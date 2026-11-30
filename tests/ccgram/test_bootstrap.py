@@ -437,6 +437,38 @@ class TestResetForTesting:
 
 
 class TestVerifyHooksInstalled:
+    @pytest.fixture(autouse=True)
+    def _no_codex_check(self):
+        with patch("ccgram.bootstrap._verify_codex_hooks_installed") as check:
+            yield check
+
+    def test_checks_codex_hooks_when_codex_is_enabled(self, _no_codex_check):
+        provider = MagicMock()
+        provider.capabilities.supports_hook = False
+
+        with (
+            patch("ccgram.bootstrap.get_provider", return_value=provider),
+            patch(
+                "ccgram.bootstrap.enabled_provider_names",
+                return_value=["claude", "codex"],
+            ),
+        ):
+            bootstrap.verify_hooks_installed()
+
+        _no_codex_check.assert_called_once_with()
+
+    def test_skips_codex_hooks_when_codex_is_disabled(self, _no_codex_check):
+        provider = MagicMock()
+        provider.capabilities.supports_hook = False
+
+        with (
+            patch("ccgram.bootstrap.get_provider", return_value=provider),
+            patch("ccgram.bootstrap.enabled_provider_names", return_value=["claude"]),
+        ):
+            bootstrap.verify_hooks_installed()
+
+        _no_codex_check.assert_not_called()
+
     def test_skips_when_provider_does_not_support_hooks(self):
         provider = MagicMock()
         provider.capabilities.supports_hook = False
@@ -463,7 +495,7 @@ class TestVerifyHooksInstalled:
     def test_logs_install_hint_for_non_claude_managed_provider(self):
         provider = MagicMock()
         provider.capabilities.supports_hook = True
-        provider.capabilities.name = "codex"
+        provider.capabilities.name = "gemini"
         provider.capabilities.hook_install_managed_by_ccgram = True
 
         with (
@@ -476,7 +508,7 @@ class TestVerifyHooksInstalled:
         logger.debug.assert_called_once()
         # Message includes the provider name and the install command.
         args = logger.debug.call_args[0]
-        assert "codex" in args
+        assert "gemini" in args
 
     def test_no_hint_for_non_managed_provider(self):
         provider = MagicMock()
@@ -491,6 +523,35 @@ class TestVerifyHooksInstalled:
             bootstrap.verify_hooks_installed()
 
         logger.info.assert_not_called()
+        logger.warning.assert_not_called()
+
+
+class TestVerifyCodexHooksInstalled:
+    def test_warns_when_codex_hooks_are_missing(self):
+        with (
+            patch(
+                "ccgram.doctor_cmd._check_hooks",
+                return_value=("fail", "no hook events installed", {}),
+            ),
+            patch("ccgram.bootstrap.logger") as logger,
+        ):
+            bootstrap._verify_codex_hooks_installed()
+
+        logger.warning.assert_called_once()
+
+    def test_quiet_when_codex_hooks_are_installed(self):
+        # Lazy: mirrors the lazy import in bootstrap.
+        from ccgram.doctor_cmd import _PASS
+
+        with (
+            patch(
+                "ccgram.doctor_cmd._check_hooks",
+                return_value=(_PASS, "all 2 hook events installed", {}),
+            ),
+            patch("ccgram.bootstrap.logger") as logger,
+        ):
+            bootstrap._verify_codex_hooks_installed()
+
         logger.warning.assert_not_called()
 
 

@@ -49,7 +49,7 @@ from .handlers.topics.topic_orchestration import (
 from .session_map import register_in_flight_window_predicate
 from .handlers.topics.topic_provisioning_recovery import recover_topic_provisioning
 from .multiplexer import get_multiplexer, install_multiplexer, multiplexer
-from .providers import get_provider
+from .providers import enabled_provider_names, get_provider
 from .session import session_manager
 from .telegram_client import PTBTelegramClient
 from .thread_router import thread_router
@@ -119,15 +119,34 @@ async def _deliver_telegram_batch(
         await handle_new_message(message, client)
 
 
+def _verify_codex_hooks_installed() -> None:
+    """Warn if Codex hooks are missing; they are the only way Codex windows link."""
+    # Lazy: doctor checks are needed only for this one startup check.
+    from .doctor_cmd import _PASS, _check_hooks
+
+    status, message, _events = _check_hooks("codex")
+    if status != _PASS:
+        logger.warning(
+            "Codex hooks: %s. Codex windows stay unlinked without them. "
+            "Run: ccgram hook --provider codex --install",
+            message,
+        )
+
+
 def verify_hooks_installed() -> None:
-    """Warn if managed hooks are missing for the default provider."""
+    """Warn if managed hooks are missing for Codex or the default provider."""
+    if "codex" in enabled_provider_names():
+        _verify_codex_hooks_installed()
     provider = get_provider()
     if not provider.capabilities.supports_hook:
         return
     provider_name = provider.capabilities.name
     if provider_name != "claude":
-        if provider.capabilities.hook_install_managed_by_ccgram:
-            # DEBUG (not INFO/WARNING): Codex/Gemini/Pi fall back to transcript
+        if (
+            provider_name != "codex"
+            and provider.capabilities.hook_install_managed_by_ccgram
+        ):
+            # DEBUG (not INFO/WARNING): Gemini/Pi fall back to transcript
             # discovery when hooks are absent, so this is an opt-in latency tip,
             # not a degraded state — it should not greet every startup at INFO.
             logger.debug(

@@ -49,15 +49,22 @@ class TestHookAwareCapabilities:
 
 
 class TestCodexLaunchArgs:
+    def test_fresh_launch_keeps_codex_out_of_the_background_server(self) -> None:
+        assert CodexProvider().make_launch_args() == "--no-daemon"
+
     def test_resume_uses_subcommand(self) -> None:
         codex = CodexProvider()
         result = codex.make_launch_args(resume_id="abc-123")
-        assert result == "resume abc-123"
+        assert result == "--no-daemon resume abc-123"
 
     def test_continue_uses_resume_last(self) -> None:
         codex = CodexProvider()
         result = codex.make_launch_args(use_continue=True)
-        assert result == "resume --last"
+        assert result == "--no-daemon resume --last"
+
+    def test_codex_does_not_guess_its_transcript(self) -> None:
+        # The SessionStart hook is the only source of a Codex window's link.
+        assert CodexProvider().discover_transcript("/my/project", "ccgram:@7") is None
 
 
 class TestGeminiLaunchArgs:
@@ -658,327 +665,6 @@ def _write_gemini_session(
     return fpath
 
 
-def _write_codex_session(
-    sessions_dir: Path,
-    date_parts: str,
-    name: str,
-    session_id: str,
-    cwd: str,
-    *,
-    source: object = "cli",
-    originator: object = "codex_cli_rs",
-) -> Path:
-    """Write a fake Codex session JSONL.
-
-    ``source`` and ``originator`` mirror the keys real Codex writes into the
-    ``session_meta`` payload. Pass ``originator=None`` to omit the field
-    entirely (simulating older transcripts that predate the field).
-    """
-    day_dir = sessions_dir / date_parts
-    day_dir.mkdir(parents=True, exist_ok=True)
-    fpath = day_dir / f"{name}.jsonl"
-    payload: dict[str, object] = {"id": session_id, "cwd": cwd, "source": source}
-    if originator is not None:
-        payload["originator"] = originator
-    meta = {"type": "session_meta", "payload": payload}
-    fpath.write_text(json.dumps(meta) + "\n")
-    return fpath
-
-
-class TestCodexDiscoverTranscript:
-    def test_finds_matching_transcript(self, tmp_path: Path) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        fpath = _write_codex_session(
-            sessions_dir, "2026/03/02", "test-session", "uuid-abc", "/my/project"
-        )
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-abc"
-        assert event.cwd == "/my/project"
-        assert event.transcript_path == str(fpath)
-        assert event.window_key == "ccgram:@7"
-
-    def test_returns_none_when_no_cwd_match(self, tmp_path: Path) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        _write_codex_session(
-            sessions_dir, "2026/03/02", "test-session", "uuid-abc", "/other/project"
-        )
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is None
-
-    def test_returns_none_when_no_sessions_dir(self, tmp_path: Path) -> None:
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is None
-
-    def test_picks_most_recent_by_mtime(self, tmp_path: Path) -> None:
-
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        old = _write_codex_session(
-            sessions_dir, "2026/03/01", "old", "uuid-old", "/my/project"
-        )
-        _write_codex_session(
-            sessions_dir, "2026/03/02", "new", "uuid-new", "/my/project"
-        )
-        os.utime(old, (old.stat().st_mtime - 100, old.stat().st_mtime - 100))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-new"
-
-    def test_skips_non_session_meta_first_line(self, tmp_path: Path) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions" / "2026" / "03" / "02"
-        sessions_dir.mkdir(parents=True)
-        fpath = sessions_dir / "bad.jsonl"
-        fpath.write_text(json.dumps({"type": "response_item", "payload": {}}) + "\n")
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/any", "ccgram:@7")
-        assert event is None
-
-    def test_skips_invalid_json(self, tmp_path: Path) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions" / "2026" / "03" / "02"
-        sessions_dir.mkdir(parents=True)
-        fpath = sessions_dir / "corrupt.jsonl"
-        fpath.write_text("{not valid json\n")
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/any", "ccgram:@7")
-        assert event is None
-
-    def test_skips_empty_session_id(self, tmp_path: Path) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        _write_codex_session(sessions_dir, "2026/03/02", "no-id", "", "/my/project")
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is None
-
-    def test_skips_stale_transcript(self, tmp_path: Path) -> None:
-
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        fpath = _write_codex_session(
-            sessions_dir, "2026/03/01", "old-session", "uuid-old", "/my/project"
-        )
-        old_time = fpath.stat().st_mtime - 300
-        os.utime(fpath, (old_time, old_time))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is None
-
-    def test_matches_fresh_transcript_only(self, tmp_path: Path) -> None:
-
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        stale = _write_codex_session(
-            sessions_dir, "2026/03/01", "stale", "uuid-stale", "/my/project"
-        )
-        old_time = stale.stat().st_mtime - 300
-        os.utime(stale, (old_time, old_time))
-
-        _write_codex_session(
-            sessions_dir, "2026/03/02", "fresh", "uuid-fresh", "/my/project"
-        )
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-fresh"
-
-    def test_skips_newer_guardian_subagent_transcript(self, tmp_path: Path) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        main = _write_codex_session(
-            sessions_dir, "2026/03/01", "main", "uuid-main", "/my/project"
-        )
-        _write_codex_session(
-            sessions_dir,
-            "2026/03/02",
-            "guardian",
-            "uuid-guardian",
-            "/my/project",
-            source={"subagent": {"other": "guardian"}},
-        )
-        # Ensure guardian is "newer" so the test proves content-based filtering,
-        # not just mtime ordering — back-date main explicitly.
-        os.utime(main, (main.stat().st_mtime - 1, main.stat().st_mtime - 1))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-main"
-
-    def test_returns_none_when_only_guardian_subagent_matches(
-        self, tmp_path: Path
-    ) -> None:
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        _write_codex_session(
-            sessions_dir,
-            "2026/03/02",
-            "guardian",
-            "uuid-guardian",
-            "/my/project",
-            source={"subagent": {"other": "guardian"}},
-        )
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is None
-
-    def test_skips_codex_exec_session(self, tmp_path: Path) -> None:
-        """``codex exec`` runs (originator=codex_exec) must not be claimed by
-        hookless discovery, even if a real interactive session exists in the
-        same cwd. The interactive session wins."""
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        main = _write_codex_session(
-            sessions_dir,
-            "2026/03/01",
-            "main",
-            "uuid-main",
-            "/my/project",
-        )
-        _write_codex_session(
-            sessions_dir,
-            "2026/03/02",
-            "exec-run",
-            "uuid-exec",
-            "/my/project",
-            source="exec",
-            originator="codex_exec",
-        )
-        # Ensure exec-run is "newer" so the test proves content-based filtering,
-        # not mtime ordering — back-date main explicitly.
-        os.utime(main, (main.stat().st_mtime - 1, main.stat().st_mtime - 1))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-main"
-
-    def test_codex_desktop_exec_survives_filter(self, tmp_path: Path) -> None:
-        """Codex Desktop legitimately writes ``source = "exec"`` while keeping
-        a non-``codex_exec`` originator. Those sessions must survive the
-        filter."""
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        _write_codex_session(
-            sessions_dir,
-            "2026/03/02",
-            "desktop-exec",
-            "uuid-desktop",
-            "/my/project",
-            source="exec",
-            originator="Codex Desktop",
-        )
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-desktop"
-
-    def test_missing_originator_field_is_kept(self, tmp_path: Path) -> None:
-        """Older Codex transcripts predate the ``originator`` field. Absence of
-        the field must be treated as fail-safe-open (keep the session)."""
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        _write_codex_session(
-            sessions_dir,
-            "2026/03/02",
-            "no-originator",
-            "uuid-bare",
-            "/my/project",
-            originator=None,
-        )
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7")
-        assert event is not None
-        assert event.session_id == "uuid-bare"
-
-    def test_skips_codex_exec_when_only_match(self, tmp_path: Path) -> None:
-        """Reproduce the production bug: when the only cwd-matching session is
-        a ``codex exec`` run, discovery must return ``None`` rather than bind
-        the wrong session."""
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        _write_codex_session(
-            sessions_dir,
-            "2026/03/02",
-            "only-exec",
-            "uuid-exec",
-            "/Users/yubai/Obsidian/byheaven",
-            source="exec",
-            originator="codex_exec",
-        )
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript(
-                "/Users/yubai/Obsidian/byheaven", "ccgram:@14"
-            )
-        assert event is None
-
-
-class TestCodexDiscoverTranscriptMaxAge:
-    def test_max_age_zero_ignores_staleness(self, tmp_path: Path) -> None:
-
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        fpath = _write_codex_session(
-            sessions_dir, "2026/03/01", "old-session", "uuid-old", "/my/project"
-        )
-        old_time = fpath.stat().st_mtime - 300
-        os.utime(fpath, (old_time, old_time))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7", max_age=0)
-        assert event is not None
-        assert event.session_id == "uuid-old"
-
-    def test_max_age_none_uses_default(self, tmp_path: Path) -> None:
-
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        fpath = _write_codex_session(
-            sessions_dir, "2026/03/01", "old-session", "uuid-old", "/my/project"
-        )
-        old_time = fpath.stat().st_mtime - 300
-        os.utime(fpath, (old_time, old_time))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            event = codex.discover_transcript("/my/project", "ccgram:@7", max_age=None)
-        assert event is None
-
-    def test_explicit_max_age_respected(self, tmp_path: Path) -> None:
-
-        sessions_dir = tmp_path / ".codex" / "sessions"
-        fpath = _write_codex_session(
-            sessions_dir, "2026/03/01", "session", "uuid-abc", "/my/project"
-        )
-        old_time = fpath.stat().st_mtime - 200
-        os.utime(fpath, (old_time, old_time))
-
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            assert (
-                codex.discover_transcript("/my/project", "ccgram:@7", max_age=100)
-                is None
-            )
-            event = codex.discover_transcript("/my/project", "ccgram:@7", max_age=300)
-        assert event is not None
-        assert event.session_id == "uuid-abc"
-
-
 class TestGeminiDiscoverTranscript:
     def test_finds_session_via_project_hash_dir(self, tmp_path: Path) -> None:
         project = "/my/project"
@@ -1074,21 +760,9 @@ class TestGeminiDiscoverTranscript:
         assert event is None
 
 
-class TestHooklessDiscoverTranscriptDefault:
-    def test_codex_returns_none_when_no_sessions(self, tmp_path: Path) -> None:
-        codex = CodexProvider()
-        with patch.object(Path, "home", return_value=tmp_path):
-            assert codex.discover_transcript("/any", "ccgram:@0") is None
-
-
 class TestDiscoverTranscriptContract:
-    @pytest.mark.parametrize(
-        "provider_cls",
-        [CodexProvider, GeminiProvider],
-        ids=["codex", "gemini"],
-    )
-    def test_hookless_provider_has_discover_transcript(self, provider_cls) -> None:
-        provider = provider_cls()
+    def test_hookless_provider_has_discover_transcript(self) -> None:
+        provider = GeminiProvider()
         assert hasattr(provider, "discover_transcript")
         result = provider.discover_transcript("/nonexistent", "ccgram:@0")
         assert result is None
