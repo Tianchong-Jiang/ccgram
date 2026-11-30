@@ -28,7 +28,10 @@ from ccgram.handlers.polling.window_tick import (
     tick_window,
 )
 from ccgram.handlers.polling.polling_types import PaneTransition
-from ccgram.handlers.polling.window_tick.apply import _PANE_OUTPUT_PREVIEW_LINES
+from ccgram.handlers.polling.window_tick.apply import (
+    _PANE_OUTPUT_PREVIEW_LINES,
+    _forward_screen_errors,
+)
 from ccgram.providers.base import StatusUpdate
 from ccgram.handlers.topics.topic_orchestration import (
     clear_pending_creation,
@@ -1137,3 +1140,35 @@ class TestForwardPaneOutput:
             mock_send.side_effect = TelegramError("boom")
             await _forward_pane_output(bot, 1, "@0", 42, "%1", "output")
         mock_send.assert_awaited_once()
+
+
+class TestForwardScreenErrors:
+    @staticmethod
+    @contextmanager
+    def _env(screens):
+        with (
+            patch.object(window_tick.apply, "thread_router") as mock_tr,
+            patch.object(
+                window_tick.apply, "safe_send", new_callable=AsyncMock
+            ) as mock_send,
+            patch.object(window_tick.apply, "_get_provider") as mock_provider,
+        ):
+            mock_tr.resolve_chat_id.return_value = -100
+            mock_provider.return_value.parse_screen_errors.side_effect = screens
+            yield mock_send
+
+    async def test_errors_on_screen_at_first_poll_are_not_posted(self):
+        bot = AsyncMock(spec=Bot)
+        with self._env([{"a": "old"}, {"a": "old"}]) as mock_send:
+            for _ in range(2):
+                await _forward_screen_errors(bot, 1, "@0", 42, "pane")
+        mock_send.assert_not_called()
+
+    async def test_new_error_is_posted_once(self):
+        bot = AsyncMock(spec=Bot)
+        with self._env([{}, {"a": "quota"}, {"a": "quota"}]) as mock_send:
+            for _ in range(3):
+                await _forward_screen_errors(bot, 1, "@0", 42, "pane")
+        mock_send.assert_called_once()
+        assert mock_send.call_args.args[1:] == (-100, "quota")
+        assert mock_send.call_args.kwargs["message_thread_id"] == 42

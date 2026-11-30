@@ -249,6 +249,14 @@ class AgentProvider(Protocol):
         """
         ...
 
+    def parse_screen_errors(self, pane_text: str) -> dict[str, str]:
+        """Find errors the agent shows on screen but never writes to its transcript.
+
+        Returns ``{error_id: message}``. The id must stay the same while the
+        error is on screen, so each error is posted to Telegram once.
+        """
+        ...
+
     def extract_bash_output(self, pane_text: str, command: str) -> str | None:
         """Extract ``!`` command output from a captured tmux pane.
 

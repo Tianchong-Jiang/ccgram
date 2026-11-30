@@ -640,3 +640,25 @@ class TestAntigravityRecoveryIntegration:
         sessions = scan_all_sessions("antigravity")
         assert len(sessions) == 1
         assert sessions[0].session_id == "sess-ag-2"
+
+
+class TestAntigravityScreenErrors:
+    def test_wrapped_error_is_joined_and_keyed_by_error_id(self):
+        pane = (
+            "> hi\n"
+            "\n"
+            "\u26a0 Individual quota reached. Please upgrade your subscription"
+            " to increase your\n"
+            "limits. Resets in 1h26m59s.\n"
+            "Error ID: 7b34ddcb-3\n"
+            "\n"
+            "  ? for shortcuts\n"
+        )
+        assert AntigravityProvider().parse_screen_errors(pane) == {
+            "7b34ddcb-3": "\u26a0 Individual quota reached. Please upgrade your"
+            " subscription to increase your limits. Resets in 1h26m59s."
+        }
+
+    def test_error_whose_warning_line_scrolled_off_is_skipped(self):
+        pane = "limits. Resets in 1h26m59s.\nError ID: 7b34ddcb-3\n"
+        assert AntigravityProvider().parse_screen_errors(pane) == {}

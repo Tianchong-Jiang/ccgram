@@ -198,8 +198,14 @@ class ClaudeProvider:
                 raw_text=raw_status,
                 display_label=format_status_display(headline),
             )
-
         return None
+
+    def parse_screen_errors(
+        self,
+        pane_text: str,  # noqa: ARG002 — protocol signature
+    ) -> dict[str, str]:
+        # Claude Code writes its API errors to the transcript.
+        return {}
 
     def extract_bash_output(self, pane_text: str, command: str) -> str | None:
         return extract_bash_output(pane_text, command)

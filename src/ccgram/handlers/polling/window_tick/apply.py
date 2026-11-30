@@ -56,6 +56,7 @@ from ..polling_state import (
     lifecycle_strategy,
     pane_status_strategy,
     terminal_poll_state,
+    terminal_screen_buffer,
 )
 from ..polling_types import PaneTransition, TickDecision
 from .decide import decide_tick
@@ -147,6 +148,47 @@ async def _transition_to_idle(
         thread_id=thread_id,
         transient=True,
     )
+
+
+# ── On-screen errors ──────────────────────────────────────────────────
+
+
+async def _forward_screen_errors(
+    bot: "Bot",
+    user_id: int,
+    window_id: str,
+    thread_id: int | None,
+    pane_text: str,
+    runtime: "PollingRuntime | None" = None,
+) -> None:
+    """Post errors the agent shows only on screen, once each.
+
+    Errors already on screen at the window's first poll are recorded, not
+    posted, so a bot restart does not repeat them.
+    """
+    ps = runtime.poll_state if runtime is not None else terminal_poll_state
+    sb = runtime.screen_buffer if runtime is not None else terminal_screen_buffer
+    ws = ps.get_state(window_id)
+    errors = _get_provider(window_id).parse_screen_errors(
+        sb.get_rendered_text(window_id, pane_text)
+    )
+    if ws.screen_error_ids is None:
+        ws.screen_error_ids = set(errors)
+        return
+    new = {i: m for i, m in errors.items() if i not in ws.screen_error_ids}
+    if not new:
+        return
+    ws.screen_error_ids |= new.keys()
+    chat_id = thread_router.resolve_chat_id(user_id, thread_id)
+    for message in new.values():
+        try:
+            await safe_send(
+                PTBTelegramClient(bot), chat_id, message, message_thread_id=thread_id
+            )
+        except TelegramError as exc:
+            logger.warning(
+                "screen error forward failed", window_id=window_id, error=str(exc)
+            )
 
 
 # ── Multi-pane scanning (agent teams) ─────────────────────────────────
@@ -608,6 +650,9 @@ async def _update_status(
 
     _check_vim_insert(window_id, pane_text, w, runtime=runtime)
     status = await _resolve_status(window_id, pane_text, w, runtime=runtime)
+    await _forward_screen_errors(
+        bot, user_id, window_id, thread_id, pane_text, runtime=runtime
+    )
 
     interactive_window = get_interactive_window(user_id, thread_id)
     should_check_new_ui = True

@@ -75,6 +75,12 @@ class JsonlProvider:
         # UI detection (see GeminiProvider).
         return None
 
+    def parse_screen_errors(
+        self,
+        pane_text: str,  # noqa: ARG002 — protocol signature
+    ) -> dict[str, str]:
+        return {}
+
     def extract_bash_output(self, pane_text: str, command: str) -> str | None:
         return extract_bang_output(pane_text, command)
 

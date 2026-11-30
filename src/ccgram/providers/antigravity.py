@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 from urllib.parse import unquote, urlparse
@@ -28,6 +29,11 @@ from ccgram.providers.base import (
 
 _TRANSCRIPT_MAX_AGE_SECS = 120.0
 _MAX_CWD_SCAN_LINES = 30
+
+# agy prints quota and API errors only on screen: "⚠ <message>", wrapped to
+# the pane width, then "Error ID: <id>" on its own line.
+_SCREEN_ERROR_MARK = "\u26a0"
+_SCREEN_ERROR_ID_RE = re.compile(r"Error ID: (\S+)")
 
 # Antigravity CLI known slash commands
 _ANTIGRAVITY_BUILTINS: dict[str, str] = {
@@ -369,6 +375,28 @@ class AntigravityProvider(JsonlProvider):
         ),
     )
     _BUILTINS = _ANTIGRAVITY_BUILTINS
+
+    def parse_screen_errors(self, pane_text: str) -> dict[str, str]:
+        """Collect each ``⚠ ...`` block that ends in an ``Error ID:`` line.
+
+        A block whose ``⚠`` line has scrolled off the top is skipped.
+        """
+        lines = [line.strip() for line in pane_text.splitlines()]
+        errors: dict[str, str] = {}
+        for end, line in enumerate(lines):
+            match = _SCREEN_ERROR_ID_RE.fullmatch(line)
+            if match is None:
+                continue
+            start = end - 1
+            while (
+                start >= 0
+                and lines[start]
+                and not lines[start].startswith(_SCREEN_ERROR_MARK)
+            ):
+                start -= 1
+            if start >= 0 and lines[start].startswith(_SCREEN_ERROR_MARK):
+                errors[match.group(1)] = " ".join(lines[start:end])
+        return errors
 
     def make_launch_args(
         self,

@@ -81,6 +81,8 @@ class WindowPollState:
     rc_active: bool = False
     rc_off_since: float | None = None
     last_rc_detected: bool = False
+    # Ids of on-screen errors already handled; None until the first poll.
+    screen_error_ids: set[str] | None = None
 
 
 @dataclass
