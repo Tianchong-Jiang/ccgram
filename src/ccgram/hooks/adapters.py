@@ -16,7 +16,13 @@ from ccgram.providers.base import UUID_RE
 
 from .model import HookAdapter, JsonValue, NormalizedHookEvent, ProviderName
 
-_SAFE_PROVIDERS: tuple[ProviderName, ...] = ("claude", "pi", "codex", "gemini")
+_SAFE_PROVIDERS: tuple[ProviderName, ...] = (
+    "claude",
+    "pi",
+    "codex",
+    "gemini",
+    "antigravity",
+)
 
 # Event names emitted only by Gemini — used by detect_provider_from_payload
 # to distinguish Gemini payloads when transcript path is absent. SessionStart,
@@ -303,6 +309,35 @@ class GeminiHookAdapter:
         )
 
 
+class AntigravityHookAdapter:
+    """Normalize agy hook payloads (camelCase keys)."""
+
+    provider_name: ProviderName = "antigravity"
+    event_types: tuple[str, ...] = ("SessionStart", "PreInvocation", "Stop")
+    # SessionStart links a new conversation. agy skips it on resume, so
+    # PreInvocation, which runs before every model call, links a resumed
+    # conversation before its first reply. Stop marks the end of a turn.
+    installable_events: tuple[str, ...] = event_types
+
+    def normalize(self, payload: dict[str, object]) -> NormalizedHookEvent | None:
+        event_name = _str_field(payload, "hookEventName")
+        session_id = _str_field(payload, "conversationId")
+        if event_name not in self.event_types or not UUID_RE.match(session_id):
+            return None
+        data: dict[str, JsonValue] = {}
+        if event_name == "Stop":
+            data["stop_reason"] = _str_field(payload, "terminationReason")
+        return _event(
+            provider_name=self.provider_name,
+            native_event_name=event_name,
+            canonical_event_name=event_name,
+            session_id=session_id,
+            cwd=_str_field(payload, "cwd"),
+            transcript_path=_str_field(payload, "transcriptPath"),
+            data=data,
+        )
+
+
 def _extract_claude_data(
     event_name: str, payload: dict[str, object]
 ) -> dict[str, JsonValue]:
@@ -349,6 +384,7 @@ _ADAPTERS: dict[ProviderName, HookAdapter] = {
     "pi": PiHookAdapter(),
     "codex": CodexHookAdapter(),
     "gemini": GeminiHookAdapter(),
+    "antigravity": AntigravityHookAdapter(),
 }
 
 

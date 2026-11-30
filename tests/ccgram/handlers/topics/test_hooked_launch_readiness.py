@@ -117,6 +117,44 @@ async def test_registered_hook_without_matching_foreground_keeps_request(
     assert user_data == {PENDING_THREAD_ID: 42, PENDING_THREAD_TEXT: "first request"}
 
 
+async def test_first_prompt_hook_launch_binds_without_session_map(tmp_path):
+    """Codex and agy run SessionStart on the first prompt, sent after binding."""
+    user_data = {PENDING_THREAD_ID: 42, PENDING_THREAD_TEXT: "first request"}
+    with (
+        _launch_env(
+            supports_hook=True, session_start_on_first_prompt=True, launch_command="agy"
+        ) as m,
+        patch(f"{_MODULE}asyncio.sleep", new_callable=AsyncMock),
+        patch(
+            f"{_MODULE}send_telegram_to_window",
+            new_callable=AsyncMock,
+            return_value=(True, "ok"),
+        ) as forward,
+    ):
+        m.session_map.wait_for_session_map_entry = AsyncMock(return_value=False)
+        m.adapter.resolve = AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    foreground_argv=("agy",), provider="antigravity", available=True
+                ),
+                None,
+            )
+        )
+        result = await launch_window(
+            _make_query(),
+            _make_context(user_data),
+            _request(
+                cwd=str(tmp_path),
+                provider_name="antigravity",
+                pending_text="first request",
+            ),
+        )
+
+    assert result.success
+    m.session_map.wait_for_session_map_entry.assert_not_awaited()
+    forward.assert_awaited_once()
+
+
 @pytest.mark.parametrize("available", [True, False])
 async def test_hookless_launch_rejects_another_provider(tmp_path, available):
     with (

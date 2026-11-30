@@ -83,8 +83,12 @@ _HOOK_EVENT_TYPES: tuple[str, ...] = (
 # Hook reporting is best-effort; never wait indefinitely for the bot's locks.
 _HOOK_LOCK_TIMEOUT_SECONDS = 2.0
 _HOOK_LOCK_RETRY_SECONDS = 0.05
-_KNOWN_HOOK_PROVIDERS: frozenset[str] = frozenset({"claude", "pi", "codex", "gemini"})
-# Gemini uses --background because its command hooks have no native async option.
+_KNOWN_HOOK_PROVIDERS: frozenset[str] = frozenset(
+    {"claude", "pi", "codex", "gemini", "antigravity"}
+)
+# Gemini and agy use --background because their command hooks have no native
+# async option.
+_BACKGROUND_HOOK_PROVIDERS = frozenset({"gemini", "antigravity"})
 _ASYNC_JSON_HOOK_PROVIDERS = frozenset({"codex", "pi"})
 
 
@@ -102,6 +106,10 @@ def _installable_events_for(provider_name: str) -> tuple[str, ...]:
 _CODEX_HOOK_EVENTS: tuple[str, ...] = _installable_events_for("codex")
 _GEMINI_HOOK_EVENTS: tuple[str, ...] = _installable_events_for("gemini")
 _PI_HOOK_EVENTS: tuple[str, ...] = _installable_events_for("pi")
+_ANTIGRAVITY_HOOK_EVENTS: tuple[str, ...] = _installable_events_for("antigravity")
+# agy's hooks.json maps hook names to event lists; ccgram owns this one name.
+_ANTIGRAVITY_HOOK_NAME = "ccgram"
+_ANTIGRAVITY_HOOK_TIMEOUT_SECONDS = 5
 
 
 def _codex_hooks_file() -> Path:
@@ -119,6 +127,11 @@ def _gemini_settings_file() -> Path:
     return Path.home() / ".gemini" / "settings.json"
 
 
+def _antigravity_hooks_file() -> Path:
+    """Return agy's global hooks.json path."""
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
 def _pi_hooks_file() -> Path:
     """Return the user-level Pi hooks.json path, respecting PI_CODING_AGENT_DIR."""
     agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
@@ -132,7 +145,7 @@ def _current_hook_command(provider_name: str = "claude") -> str:
     command = f"{shlex.quote(sys.executable)} -m ccgram.main hook"
     if provider_name != "claude":
         command += f" --provider {shlex.quote(provider_name)}"
-    if provider_name == "gemini":
+    if provider_name in _BACKGROUND_HOOK_PROVIDERS:
         command += " --background"
     return command
 
@@ -485,6 +498,82 @@ def _install_pi_hook() -> int:
     )
 
 
+def _antigravity_hook_definition() -> dict[str, list[dict[str, Any]]]:
+    """Return ccgram's named hook in agy's format (flat handler lists)."""
+    handler = {
+        "type": "command",
+        "command": _current_hook_command("antigravity"),
+        "timeout": _ANTIGRAVITY_HOOK_TIMEOUT_SECONDS,
+    }
+    return {event: [handler] for event in _ANTIGRAVITY_HOOK_EVENTS}
+
+
+def antigravity_installed_events(settings: dict[str, Any]) -> dict[str, bool]:
+    """Return, per event, whether ccgram's named hook in agy's hooks.json runs it."""
+    predicate = _json_hook_command_predicate("antigravity")
+    installed = settings.get(_ANTIGRAVITY_HOOK_NAME, {})
+    return {
+        event: any(
+            predicate(handler.get("command", ""))
+            for handler in installed.get(event, [])
+        )
+        for event in _ANTIGRAVITY_HOOK_EVENTS
+    }
+
+
+def _install_antigravity_hook() -> int:
+    """Write ccgram's named hook into agy's global hooks.json."""
+    path = _antigravity_hooks_file()
+    settings = _load_json_settings(path)
+    if settings is None:
+        return 1
+    settings[_ANTIGRAVITY_HOOK_NAME] = _antigravity_hook_definition()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Lazy: same rationale as _install_json_hooks.
+    from .utils import atomic_write_json
+
+    atomic_write_json(path, settings)
+    print(
+        f"antigravity hooks installed in {path}: {', '.join(_ANTIGRAVITY_HOOK_EVENTS)}"
+    )
+    return 0
+
+
+def _uninstall_antigravity_hook() -> int:
+    """Remove ccgram's named hook from agy's global hooks.json."""
+    path = _antigravity_hooks_file()
+    settings = _load_json_settings(path)
+    if settings is None:
+        return 1
+    if _ANTIGRAVITY_HOOK_NAME not in settings:
+        print(f"No antigravity hooks found in {path} — nothing to remove.")
+        return 0
+    del settings[_ANTIGRAVITY_HOOK_NAME]
+    # Lazy: same rationale as _install_json_hooks.
+    from .utils import atomic_write_json
+
+    atomic_write_json(path, settings)
+    print(f"antigravity hooks removed from {path}")
+    return 0
+
+
+def _antigravity_hook_status() -> int:
+    """Print per-event status of ccgram's hook in agy's hooks.json."""
+    path = _antigravity_hooks_file()
+    settings = _load_json_settings(path)
+    if settings is None:
+        return 1
+    statuses = antigravity_installed_events(settings)
+    for event_type, installed in statuses.items():
+        print(f"  {event_type}: {'installed' if installed else 'MISSING'}")
+    if all(statuses.values()):
+        print("All hooks installed")
+        return 0
+    missing = [event for event, installed in statuses.items() if not installed]
+    print(f"Missing hooks: {', '.join(missing)}")
+    return 1
+
+
 def _uninstall_json_hooks(path: Path, provider_name: str) -> int:
     """Remove provider-specific ccgram hooks from a JSON settings file."""
     settings = _load_json_settings(path)
@@ -567,7 +656,7 @@ def _json_hook_status(path: Path, provider_name: str, events: tuple[str, ...]) -
     return 1
 
 
-def _install_hook(provider_name: str = "claude") -> int:  # noqa: PLR0912
+def _install_hook(provider_name: str = "claude") -> int:  # noqa: PLR0911, PLR0912
     """Install ccgram hooks for all event types into provider settings.
 
     Returns 0 on success, 1 on error.
@@ -579,6 +668,8 @@ def _install_hook(provider_name: str = "claude") -> int:  # noqa: PLR0912
             return _install_gemini_hook()
         case "pi":
             return _install_pi_hook()
+        case "antigravity":
+            return _install_antigravity_hook()
         case "claude":
             pass
         case _:
@@ -675,6 +766,8 @@ def _uninstall_hook(provider_name: str = "claude") -> int:  # noqa: PLR0911
             return _uninstall_json_hooks(_gemini_settings_file(), "gemini")
         case "pi":
             return _uninstall_json_hooks(_pi_hooks_file(), "pi")
+        case "antigravity":
+            return _uninstall_antigravity_hook()
         case "claude":
             pass
         case _:
@@ -750,6 +843,8 @@ def _hook_status(provider_name: str = "claude") -> int:  # noqa: PLR0911
             )
         case "pi":
             return _json_hook_status(_pi_hooks_file(), "pi", _PI_HOOK_EVENTS)
+        case "antigravity":
+            return _antigravity_hook_status()
         case "claude":
             pass
         case _:
@@ -1257,6 +1352,15 @@ def _update_session_map(
                     serialize_session_map_entry,
                 )
 
+                # Hooks of one turn can race: agy runs SessionStart and the first
+                # PreInvocation together, and the later write must not drop a
+                # replay marker the monitor has not consumed yet.
+                previous = session_map.get(session_window_key, {})
+                if (
+                    previous.get("session_id") == session_id
+                    and previous.get("replay_from_start") is True
+                ):
+                    replay_from_start = True
                 session_map[session_window_key] = serialize_session_map_entry(
                     session_id,
                     cwd,
@@ -1403,7 +1507,12 @@ def _refresh_session_map_if_stale(
     reserve offset zero before consuming the marker.
     """
     existing = _read_session_map_entry(session_window_key)
-    if not existing and provider_name != "pi" and not recover_missing:
+    # agy runs no SessionStart on resume, so its later hooks create the entry.
+    if (
+        not existing
+        and provider_name not in {"pi", "antigravity"}
+        and not recover_missing
+    ):
         return
     cwd = payload_cwd or existing.get("cwd", "")
     transcript_path = _resolve_transcript_path(
@@ -1793,8 +1902,17 @@ def _hook_event_is_actionable(
 ) -> bool:
     """Validate event support before persisting deferred Pi recovery state."""
     event = normalized.canonical_event_name
-    if event not in _HOOK_EVENT_TYPES and event not in {"PreCompact", "PostCompact"}:
+    if event not in _HOOK_EVENT_TYPES and event not in {
+        "PreCompact",
+        "PostCompact",
+        "PreInvocation",
+    }:
         logger.debug("Ignoring unhandled event: %s", event)
+        return False
+    if normalized.provider_name == "antigravity" and _is_antigravity_subagent(
+        normalized
+    ):
+        logger.debug("Ignoring hook from agy subagent %s", normalized.session_id)
         return False
     if (
         normalized.provider_name == "pi"
@@ -1811,6 +1929,18 @@ def _hook_event_is_actionable(
         )
         return False
     return True
+
+
+def _is_antigravity_subagent(event: NormalizedHookEvent) -> bool:
+    """Whether agy records this conversation as another one's subagent.
+
+    agy subagents run their hooks in the parent's window under their own
+    conversation id. Before starting one, agy writes
+    ``<brain>/<parent>/.system_generated/subagents/<id>.json``.
+    """
+    # transcript_path is <brain>/<id>/.system_generated/logs/transcript_full.jsonl
+    brain_dir = cast(Path, event.transcript_path).parents[3]
+    return any(brain_dir.glob(f"*/.system_generated/subagents/{event.session_id}.json"))
 
 
 def _defer_unavailable_herdr_snapshot(
@@ -1830,8 +1960,11 @@ def _defer_unavailable_herdr_snapshot(
 def _session_start_replays_from_zero(
     provider_name: str, session_id: str, transcript_path: str
 ) -> bool:
-    """Reserve a fresh exact Claude file; never rewind existing Claude history."""
-    if provider_name == "pi":
+    """Reserve a fresh exact Claude file; never rewind existing Claude history.
+
+    agy runs SessionStart only for a new conversation, so its whole file is new.
+    """
+    if provider_name in {"pi", "antigravity"}:
         return True
     if (
         provider_name != "claude"
@@ -2060,6 +2193,8 @@ def hook_main(
 
     if background:
         _launch_hook_worker(provider_name)
+        if provider_name == "antigravity":
+            print("{}")  # agy reads every hook's stdout as a JSON object.
         return
 
     normalized = _process_hook_stdin(provider_name)

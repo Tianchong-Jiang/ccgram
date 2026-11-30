@@ -650,7 +650,10 @@ async def _create_resume_window(  # noqa: C901, PLR0912, PLR0915
         )
         raise asyncio.CancelledError
 
-    if provider.capabilities.supports_hook:
+    if (
+        provider.capabilities.supports_hook
+        and not provider.capabilities.session_start_on_first_prompt
+    ):
         try:
             map_entry_found = await session_map_sync.wait_for_session_map_entry(
                 created_wid,

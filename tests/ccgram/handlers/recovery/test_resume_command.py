@@ -1128,6 +1128,7 @@ class TestResumePickCallback:
         provider = MagicMock()
         provider.capabilities.name = "claude"
         provider.capabilities.supports_hook = True
+        provider.capabilities.session_start_on_first_prompt = False
         provider.make_launch_args.return_value = "--resume sess-1"
         with (
             patch(f"{_RC}.get_provider", return_value=provider),

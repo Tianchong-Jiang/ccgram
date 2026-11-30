@@ -346,6 +346,7 @@ class _LaunchMocks:
 def _launch_env(
     *,
     supports_hook: bool = False,
+    session_start_on_first_prompt: bool = False,
     has_yolo_confirmation: bool = False,
     chat_first_command_path: bool = False,
     launch_command: str = "claude",
@@ -416,6 +417,7 @@ def _launch_env(
         session_map.wait_for_session_map_entry = AsyncMock(return_value=True)
         registry.get.return_value.capabilities = MagicMock(
             supports_hook=supports_hook,
+            session_start_on_first_prompt=session_start_on_first_prompt,
             has_yolo_confirmation=has_yolo_confirmation,
             chat_first_command_path=chat_first_command_path,
         )

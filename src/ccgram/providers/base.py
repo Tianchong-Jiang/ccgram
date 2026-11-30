@@ -161,6 +161,10 @@ class ProviderCapabilities:
     launch_command: str  # e.g. "claude", "codex"
     supports_hook: bool = False
     hook_install_managed_by_ccgram: bool = False
+    # True when the agent runs its SessionStart hook on the first prompt, not
+    # at launch (Codex, agy). Launch and resume then wait for the agent process
+    # instead of the session map, which only fills after that prompt is sent.
+    session_start_on_first_prompt: bool = False
     supports_resume: bool = False
     supports_resume_picker: bool = False
     supports_continue: bool = False

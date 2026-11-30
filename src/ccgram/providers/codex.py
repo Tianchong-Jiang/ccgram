@@ -68,6 +68,7 @@ class CodexProvider(JsonlProvider):
         launch_command="codex",
         supports_hook=True,
         hook_install_managed_by_ccgram=True,
+        session_start_on_first_prompt=True,
         supports_resume=True,
         supports_continue=True,
         supports_structured_transcript=True,

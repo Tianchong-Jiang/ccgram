@@ -216,10 +216,12 @@ def _resolve_hook_check_config(
     """
     # Lazy: hook helpers reach back into bot wiring; defer until doctor runs
     from .hook import (
+        _ANTIGRAVITY_HOOK_EVENTS,
         _CODEX_HOOK_EVENTS,
         _GEMINI_HOOK_EVENTS,
         _HOOK_EVENT_TYPES,
         _PI_HOOK_EVENTS,
+        _antigravity_hooks_file,
         _claude_settings_file,
         _codex_hooks_file,
         _gemini_settings_file,
@@ -244,6 +246,12 @@ def _resolve_hook_check_config(
             _pi_hooks_file(),
             _PI_HOOK_EVENTS,
             _json_hook_command_predicate("pi"),
+        )
+    if provider_name == "antigravity":
+        return (
+            _antigravity_hooks_file(),
+            _ANTIGRAVITY_HOOK_EVENTS,
+            _json_hook_command_predicate("antigravity"),
         )
     if provider_name == "claude":
         return _claude_settings_file(), _HOOK_EVENT_TYPES, None
@@ -275,6 +283,37 @@ def _scan_json_hook_events(
     return statuses
 
 
+def _installed_event_status(
+    provider_name: str,
+    settings: dict,
+    events: tuple[str, ...],
+    predicate: Callable[[str], bool] | None,
+) -> dict[str, bool]:
+    """Return, per hook event, whether the provider's settings hold ccgram's hook."""
+    if predicate is None:
+        # Lazy: claude uses its own settings.json scanner
+        from .hook import get_installed_events
+
+        return get_installed_events(settings)
+    if provider_name == "antigravity":
+        # Lazy: defer hook module dependencies until agy diagnostics run.
+        from .hook import antigravity_installed_events
+
+        return antigravity_installed_events(settings)
+    if provider_name == "pi":
+        # Pi's hook-runner accepts either a nested `hooks` map or a flat
+        # hooks.json event map, with the nested object taking precedence.
+        # Lazy: defer hook module dependencies until Pi diagnostics run.
+        from .hook import _json_hook_events
+
+        hook_events = _json_hook_events(settings, "pi")
+        if hook_events is None:
+            return dict.fromkeys(events, False)
+        hooks, _flat = hook_events
+        return _scan_json_hook_events({"hooks": hooks}, events, predicate)
+    return _scan_json_hook_events(settings, events, predicate)
+
+
 def _check_hooks(provider_name: str = "claude") -> tuple[str, str, dict[str, bool]]:
     """Check hook installation for all event types.
 
@@ -299,25 +338,7 @@ def _check_hooks(provider_name: str = "claude") -> tuple[str, str, dict[str, boo
     if not isinstance(settings, dict):
         return _FAIL, "hooks not installed (expected a JSON object)", all_missing
 
-    if predicate is None:
-        # Lazy: claude uses its own settings.json scanner
-        from .hook import get_installed_events
-
-        event_status = get_installed_events(settings)
-    elif provider_name == "pi":
-        # Pi's hook-runner accepts either a nested `hooks` map or a flat
-        # hooks.json event map, with the nested object taking precedence.
-        # Lazy: defer hook module dependencies until Pi diagnostics run.
-        from .hook import _json_hook_events
-
-        hook_events = _json_hook_events(settings, "pi")
-        if hook_events is None:
-            event_status = all_missing
-        else:
-            hooks, _flat = hook_events
-            event_status = _scan_json_hook_events({"hooks": hooks}, events, predicate)
-    else:
-        event_status = _scan_json_hook_events(settings, events, predicate)
+    event_status = _installed_event_status(provider_name, settings, events, predicate)
     installed = [e for e, v in event_status.items() if v]
     missing = [e for e, v in event_status.items() if not v]
 

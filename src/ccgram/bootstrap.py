@@ -119,31 +119,40 @@ async def _deliver_telegram_batch(
         await handle_new_message(message, client)
 
 
-def _verify_codex_hooks_installed() -> None:
-    """Warn if Codex hooks are missing; they are the only way Codex windows link."""
+# Providers whose windows link to their conversations only through hooks.
+_HOOK_ONLY_PROVIDERS: tuple[str, ...] = ("codex", "antigravity")
+
+
+def _verify_hook_only_provider(provider_name: str) -> None:
+    """Warn if a provider's hooks are missing; they are its only way to link."""
     # Lazy: doctor checks are needed only for this one startup check.
     from .doctor_cmd import _PASS, _check_hooks
 
-    status, message, _events = _check_hooks("codex")
+    status, message, _events = _check_hooks(provider_name)
     if status != _PASS:
         logger.warning(
-            "Codex hooks: %s. Codex windows stay unlinked without them. "
-            "Run: ccgram hook --provider codex --install",
+            "%s hooks: %s. %s windows stay unlinked without them. "
+            "Run: ccgram hook --provider %s --install",
+            provider_name,
             message,
+            provider_name,
+            provider_name,
         )
 
 
 def verify_hooks_installed() -> None:
-    """Warn if managed hooks are missing for Codex or the default provider."""
-    if "codex" in enabled_provider_names():
-        _verify_codex_hooks_installed()
+    """Warn if managed hooks are missing for hook-only or default providers."""
+    enabled = enabled_provider_names()
+    for name in _HOOK_ONLY_PROVIDERS:
+        if name in enabled:
+            _verify_hook_only_provider(name)
     provider = get_provider()
     if not provider.capabilities.supports_hook:
         return
     provider_name = provider.capabilities.name
     if provider_name != "claude":
         if (
-            provider_name != "codex"
+            provider_name not in _HOOK_ONLY_PROVIDERS
             and provider.capabilities.hook_install_managed_by_ccgram
         ):
             # DEBUG (not INFO/WARNING): Gemini/Pi fall back to transcript

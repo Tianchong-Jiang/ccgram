@@ -551,7 +551,8 @@ async def _await_agent_ready(
 ) -> bool:
     """Wait until the created target reports a live, matching agent foreground."""
     adapter = adapter_for(context.bot_data)
-    if provider.capabilities.supports_hook:
+    caps = provider.capabilities
+    if caps.supports_hook and not caps.session_start_on_first_prompt:
         if not await session_map_sync.wait_for_session_map_entry(
             window_id, resolve_window_id=window_query.resolve_window_alias
         ):

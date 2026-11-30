@@ -48,6 +48,21 @@ def test_background_hook_hands_off_payload_without_waiting(
     }
 
 
+def test_background_agy_hook_answers_with_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy reads every hook's stdout as a JSON object."""
+    monkeypatch.setenv("CCGRAM_DIR", str(tmp_path))
+    with patch("ccgram.hook.subprocess.Popen", return_value=object()) as spawn:
+        result = CliRunner().invoke(
+            cli, ["hook", "--provider", "antigravity", "--background"], input="{}"
+        )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {}
+    assert spawn.call_args.args[0][-2:] == ["--provider", "antigravity"]
+
+
 def test_background_hook_spawn_failure_does_not_block_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

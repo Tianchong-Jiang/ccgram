@@ -3,8 +3,16 @@
 Antigravity CLI is an AI coding agent surface with directory-scoped sessions,
 JSONL transcript logs, custom step index / timestamp fields, and tool calls.
 
+Like Claude Code, an agy window is linked to its conversation only by agy's
+hooks (``~/.gemini/config/hooks.json``), which run inside the window and report
+the conversation id and transcript path. agy runs SessionStart on the first
+prompt of a new conversation (and after ``/clear``), not on resume; the
+PreInvocation hook then links a resumed conversation before its first reply.
+
 Transcript format:
-  - Location: ``~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl``
+  - Location: ``~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl``
+    (``transcript.jsonl`` beside it holds the same entries with long replies cut
+    to about 4,000 characters; it is still used to list resumable conversations)
   - Entries: ``{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "...", "content": "..."}``
   - Assistant responses: ``{"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", ...}``
 """
@@ -24,10 +32,8 @@ from ccgram.providers.base import (
     ProviderCapabilities,
     RESUME_ID_RE,
     ResumableSession,
-    SessionStartEvent,
 )
 
-_TRANSCRIPT_MAX_AGE_SECS = 120.0
 _MAX_CWD_SCAN_LINES = 30
 
 # agy prints quota and API errors only on screen: "⚠ <message>", wrapped to
@@ -249,13 +255,6 @@ def _read_antigravity_workspace_cwd(
     return None
 
 
-def _match_antigravity_cwd(log_file: Path, target_cwd: str) -> bool:
-    """Return whether the transcript declares exactly ``target_cwd``."""
-    if not target_cwd:
-        return True
-    return _read_antigravity_workspace_cwd(log_file, target_cwd=target_cwd) is not None
-
-
 def _collect_brain_candidates(
     brain_dir: Path, age_limit: float, now: float
 ) -> list[tuple[float, Path, str]]:
@@ -318,35 +317,15 @@ def _cached_resumable_sessions(
     return sessions
 
 
-def _mapped_transcript_candidate(
-    brain_dirs: list[Path],
-    resolved_cwd: str,
-    age_limit: float,
-    now: float,
-) -> tuple[bool, tuple[float, Path, str] | None]:
-    candidates: list[tuple[float, Path, str]] = []
-    for brain_dir in brain_dirs:
-        session_id = _read_last_conversations(brain_dir).get(resolved_cwd)
-        if session_id is None:
-            continue
-        log_file = _conversation_transcript(brain_dir, session_id)
-        try:
-            mtime = log_file.stat().st_mtime
-        except OSError:
-            continue
-        if age_limit > 0 and now - mtime > age_limit:
-            continue
-        candidates.append((mtime, log_file, session_id))
-    return len(candidates) > 1, candidates[0] if len(candidates) == 1 else None
-
-
 class AntigravityProvider(JsonlProvider):
     """Provider for Google Antigravity CLI (agy)."""
 
     _CAPS = ProviderCapabilities(
         name="antigravity",
         launch_command="agy",
-        supports_hook=False,
+        supports_hook=True,
+        hook_install_managed_by_ccgram=True,
+        session_start_on_first_prompt=True,
         supports_resume=True,
         supports_resume_picker=True,
         supports_continue=True,
@@ -459,55 +438,6 @@ class AntigravityProvider(JsonlProvider):
         candidates.sort(key=lambda item: item[0], reverse=True)
         sessions = [session for _, session in candidates]
         return sessions[:limit] if limit is not None else sessions
-
-    def discover_transcript(
-        self,
-        cwd: str,
-        window_key: str,
-        *,
-        max_age: float | None = None,
-    ) -> SessionStartEvent | None:
-        """Discover latest Antigravity CLI transcript on disk matching window."""
-        resolved_cwd = _resolve_workspace_path(cwd) if cwd else None
-        if resolved_cwd is None:
-            return None
-
-        brain_dirs = get_antigravity_brain_dirs()
-        if not brain_dirs:
-            return None
-
-        age_limit = _TRANSCRIPT_MAX_AGE_SECS if max_age is None else max_age
-        now = time.time()
-
-        ambiguous_mapping, selected = _mapped_transcript_candidate(
-            brain_dirs, resolved_cwd, age_limit, now
-        )
-        if ambiguous_mapping:
-            return None
-        if selected is None:
-            candidates: list[tuple[float, Path, str]] = []
-            for brain_dir in brain_dirs:
-                candidates.extend(_collect_brain_candidates(brain_dir, age_limit, now))
-            candidates.sort(reverse=True)
-            selected = next(
-                (
-                    candidate
-                    for candidate in candidates
-                    if _match_antigravity_cwd(candidate[1], resolved_cwd)
-                ),
-                None,
-            )
-            if selected is None:
-                return None
-
-        _, latest_file, session_id = selected
-
-        return SessionStartEvent(
-            session_id=session_id,
-            cwd=resolved_cwd,
-            transcript_path=str(latest_file),
-            window_key=window_key,
-        )
 
     def has_output_since(self, transcript_path: str, offset: int) -> bool:
         """Check if any transcript output appeared after *offset*."""

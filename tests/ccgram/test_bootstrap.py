@@ -438,11 +438,11 @@ class TestResetForTesting:
 
 class TestVerifyHooksInstalled:
     @pytest.fixture(autouse=True)
-    def _no_codex_check(self):
-        with patch("ccgram.bootstrap._verify_codex_hooks_installed") as check:
+    def _no_hook_only_check(self):
+        with patch("ccgram.bootstrap._verify_hook_only_provider") as check:
             yield check
 
-    def test_checks_codex_hooks_when_codex_is_enabled(self, _no_codex_check):
+    def test_checks_hook_only_providers_that_are_enabled(self, _no_hook_only_check):
         provider = MagicMock()
         provider.capabilities.supports_hook = False
 
@@ -450,14 +450,17 @@ class TestVerifyHooksInstalled:
             patch("ccgram.bootstrap.get_provider", return_value=provider),
             patch(
                 "ccgram.bootstrap.enabled_provider_names",
-                return_value=["claude", "codex"],
+                return_value=["claude", "codex", "antigravity"],
             ),
         ):
             bootstrap.verify_hooks_installed()
 
-        _no_codex_check.assert_called_once_with()
+        assert [c.args for c in _no_hook_only_check.call_args_list] == [
+            ("codex",),
+            ("antigravity",),
+        ]
 
-    def test_skips_codex_hooks_when_codex_is_disabled(self, _no_codex_check):
+    def test_skips_hook_only_providers_that_are_disabled(self, _no_hook_only_check):
         provider = MagicMock()
         provider.capabilities.supports_hook = False
 
@@ -467,7 +470,7 @@ class TestVerifyHooksInstalled:
         ):
             bootstrap.verify_hooks_installed()
 
-        _no_codex_check.assert_not_called()
+        _no_hook_only_check.assert_not_called()
 
     def test_skips_when_provider_does_not_support_hooks(self):
         provider = MagicMock()
@@ -526,8 +529,8 @@ class TestVerifyHooksInstalled:
         logger.warning.assert_not_called()
 
 
-class TestVerifyCodexHooksInstalled:
-    def test_warns_when_codex_hooks_are_missing(self):
+class TestVerifyHookOnlyProvider:
+    def test_warns_when_hooks_are_missing(self):
         with (
             patch(
                 "ccgram.doctor_cmd._check_hooks",
@@ -535,11 +538,12 @@ class TestVerifyCodexHooksInstalled:
             ),
             patch("ccgram.bootstrap.logger") as logger,
         ):
-            bootstrap._verify_codex_hooks_installed()
+            bootstrap._verify_hook_only_provider("antigravity")
 
         logger.warning.assert_called_once()
+        assert "antigravity" in logger.warning.call_args.args
 
-    def test_quiet_when_codex_hooks_are_installed(self):
+    def test_quiet_when_hooks_are_installed(self):
         # Lazy: mirrors the lazy import in bootstrap.
         from ccgram.doctor_cmd import _PASS
 
@@ -550,7 +554,7 @@ class TestVerifyCodexHooksInstalled:
             ),
             patch("ccgram.bootstrap.logger") as logger,
         ):
-            bootstrap._verify_codex_hooks_installed()
+            bootstrap._verify_hook_only_provider("codex")
 
         logger.warning.assert_not_called()
 

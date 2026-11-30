@@ -405,7 +405,7 @@ async def test_same_provider_readmission_preserves_primary_map_entry(
 
 
 def test_hookless_provider_waits_for_transcript_discovery():
-    assert "transcript discovery" in ac._tracking_wait_message("antigravity")
+    assert "transcript discovery" in ac._tracking_wait_message("shell")
 
 
 @pytest.mark.parametrize(

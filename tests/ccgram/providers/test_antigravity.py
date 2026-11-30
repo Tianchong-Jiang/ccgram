@@ -1,6 +1,3 @@
-import json
-import os
-import time
 import pytest
 
 from ccgram.providers import (
@@ -24,6 +21,9 @@ class TestAntigravityCapabilities:
         assert caps.name == "antigravity"
         assert caps.launch_command == "agy"
         assert caps.has_yolo_confirmation is False
+        assert caps.supports_hook is True
+        assert caps.hook_install_managed_by_ccgram is True
+        assert caps.session_start_on_first_prompt is True
         assert caps.supports_resume is True
         assert caps.supports_continue is True
         assert caps.supports_user_command_discovery is False
@@ -181,235 +181,21 @@ class TestAntigravityExecutableAndDataResolution:
         assert brain.resolve() in dirs
 
 
-class TestAntigravityCwdMatching:
-    def test_discover_transcript_exact_match(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
+class TestAntigravityLinksOnlyThroughHooks:
+    def test_never_guesses_a_transcript_from_cwd(self, tmp_path, monkeypatch):
+        """A recent conversation in the same folder may belong to another window."""
         brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        session_dir = brain / "test-session-id" / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        transcript_file = session_dir / "transcript.jsonl"
-        proj_dir = tmp_path / "my_project"
-        proj_dir.mkdir()
-        transcript_file.write_text(f'{{"cwd": "file://{proj_dir.resolve()}"}}\n')
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(proj_dir), "shared:@0")
-        assert event is not None
-        assert event.session_id == "test-session-id"
-
-    def test_discovers_real_cli_layout_from_last_conversations(
-        self, tmp_path, monkeypatch
-    ):
-        provider = AntigravityProvider()
-        data_root = tmp_path / ".gemini" / "antigravity-cli"
-        brain = data_root / "brain"
-        session_id = "a4186fac-9bf9-40d2-b655-02bdd21cf0dd"
-        session_dir = brain / session_id / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        (session_dir / "transcript.jsonl").write_text(
-            json.dumps(
-                {
-                    "type": "USER_INPUT",
-                    "source": "USER_EXPLICIT",
-                    "content": "hello",
-                }
-            )
-            + "\n"
-        )
-        project = tmp_path / "project"
-        project.mkdir()
-        cache = data_root / "cache" / "last_conversations.json"
-        cache.parent.mkdir()
-        cache.write_text(json.dumps({str(project): session_id}))
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(project), "shared:@0")
-
-        assert event is not None
-        assert event.session_id == session_id
-        assert event.cwd == str(project.resolve())
-
-    def test_last_conversations_requires_exact_workspace(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        data_root = tmp_path / ".gemini" / "antigravity-cli"
-        session_id = "a4186fac-9bf9-40d2-b655-02bdd21cf0dd"
-        session_dir = data_root / "brain" / session_id / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        (session_dir / "transcript.jsonl").write_text('{"type":"USER_INPUT"}\n')
-        project = tmp_path / "app"
-        project.mkdir()
-        sibling = tmp_path / "app-other"
-        sibling.mkdir()
-        cache = data_root / "cache" / "last_conversations.json"
-        cache.parent.mkdir()
-        cache.write_text(json.dumps({str(sibling): session_id}))
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        assert provider.discover_transcript(str(project), "shared:@0") is None
-
-    def test_ambiguous_canonical_workspace_mapping_fails_closed(
-        self, tmp_path, monkeypatch
-    ):
-        provider = AntigravityProvider()
-        data_root = tmp_path / ".gemini" / "antigravity-cli"
-        project = tmp_path / "project"
-        project.mkdir()
-        alias = tmp_path / "project-alias"
-        alias.symlink_to(project, target_is_directory=True)
-        session_ids = (
-            "a4186fac-9bf9-40d2-b655-02bdd21cf0dd",
-            "b4186fac-9bf9-40d2-b655-02bdd21cf0dd",
-        )
-        for session_id in session_ids:
-            log_dir = data_root / "brain" / session_id / ".system_generated" / "logs"
-            log_dir.mkdir(parents=True)
-            (log_dir / "transcript.jsonl").write_text('{"type":"USER_INPUT"}\n')
-        cache = data_root / "cache" / "last_conversations.json"
-        cache.parent.mkdir()
-        cache.write_text(
-            json.dumps({str(project): session_ids[0], str(alias): session_ids[1]})
-        )
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        assert provider.discover_transcript(str(project), "shared:@0") is None
-
-    def test_discover_transcript_requires_cwd(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        session_dir = brain / "test-session-id" / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        (session_dir / "transcript.jsonl").write_text(
+        logs = brain / "test-session-id" / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text(
             f'{{"cwd": "file://{tmp_path.resolve()}"}}\n'
         )
-
         monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        assert provider.discover_transcript("", "shared:@0") is None
 
-    def test_content_file_uri_is_not_workspace_identity(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        session_dir = brain / "content-only" / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        target_dir = tmp_path / "target_proj"
-        target_dir.mkdir()
-        (session_dir / "transcript.jsonl").write_text(
-            json.dumps({"type": "USER_INPUT", "content": f"file://{target_dir}"}) + "\n"
+        assert (
+            AntigravityProvider().discover_transcript(str(tmp_path), "shared:@0")
+            is None
         )
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        assert provider.discover_transcript(str(target_dir), "shared:@0") is None
-
-    def test_nested_content_workspace_is_not_identity(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        session_dir = brain / "nested-content" / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        target_dir = tmp_path / "target_proj"
-        target_dir.mkdir()
-        (session_dir / "transcript.jsonl").write_text(
-            json.dumps(
-                {"type": "MODEL", "content": {"directory": f"file://{target_dir}"}}
-            )
-            + "\n"
-        )
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        assert provider.discover_transcript(str(target_dir), "shared:@0") is None
-
-    def test_discover_transcript_no_match_returns_none(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        session_dir = brain / "other-session" / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        (session_dir / "transcript.jsonl").write_text(
-            f'{{"cwd": "file://{tmp_path}/other_proj"}}\n'
-        )
-
-        target_dir = tmp_path / "target_proj"
-        target_dir.mkdir()
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(target_dir), "shared:@0")
-        assert event is None
-
-    def test_discover_transcript_sibling_prefix_isolation(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-
-        app_dir = tmp_path / "app"
-        app_dir.mkdir()
-        app_other_dir = tmp_path / "app-other"
-        app_other_dir.mkdir()
-
-        s1 = brain / "sess-app-other" / ".system_generated" / "logs"
-        s1.mkdir(parents=True)
-        (s1 / "transcript.jsonl").write_text(
-            f'{{"cwd": "file://{app_other_dir.resolve()}"}}\n'
-        )
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(app_dir), "shared:@0")
-        assert event is None
-
-    def test_discover_transcript_descendant_isolation(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-
-        app_dir = tmp_path / "app"
-        app_dir.mkdir()
-        subdir = app_dir / "subdir"
-        subdir.mkdir()
-
-        s1 = brain / "sess-subdir" / ".system_generated" / "logs"
-        s1.mkdir(parents=True)
-        (s1 / "transcript.jsonl").write_text(
-            f'{{"cwd": "file://{subdir.resolve()}"}}\n'
-        )
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(app_dir), "shared:@0")
-        assert event is None
-
-    def test_discover_transcript_multiple_candidates_picks_newest_matching(
-        self, tmp_path, monkeypatch
-    ):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        proj = tmp_path / "project"
-        proj.mkdir()
-
-        now = time.time()
-        s1 = brain / "sess-old" / ".system_generated" / "logs"
-        s1.mkdir(parents=True)
-        f1 = s1 / "transcript.jsonl"
-        f1.write_text(f'{{"cwd": "file://{proj.resolve()}"}}\n')
-
-        s2 = brain / "sess-new" / ".system_generated" / "logs"
-        s2.mkdir(parents=True)
-        f2 = s2 / "transcript.jsonl"
-        f2.write_text(f'{{"cwd": "file://{proj.resolve()}"}}\n')
-
-        os.utime(f1, (now - 20, now - 20))
-        os.utime(f2, (now - 5, now - 5))
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(proj), "shared:@0")
-        assert event is not None
-        assert event.session_id == "sess-new"
-
-    def test_discover_transcript_max_age_zero(self, tmp_path, monkeypatch):
-        provider = AntigravityProvider()
-        brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
-        session_dir = brain / "test-session-id" / ".system_generated" / "logs"
-        session_dir.mkdir(parents=True)
-        (session_dir / "transcript.jsonl").write_text(
-            f'{{"cwd": "file://{tmp_path.resolve()}"}}\n'
-        )
-
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-        event = provider.discover_transcript(str(tmp_path), "shared:@0", max_age=0)
-        assert event is not None
-        assert event.session_id == "test-session-id"
 
 
 class TestAntigravityResumeAndContinue:

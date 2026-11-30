@@ -246,6 +246,7 @@ class TestProviderScopedResumeLaunch:
         provider = MagicMock()
         provider.capabilities.name = "antigravity"
         provider.capabilities.supports_hook = True
+        provider.capabilities.session_start_on_first_prompt = True
         monkeypatch.setattr(
             resume_command, "get_provider_for_window", MagicMock(return_value=provider)
         )
@@ -286,7 +287,9 @@ class TestProviderScopedResumeLaunch:
                 {"provider": "antigravity", "directory": str(tmp_path)},
                 CreationOptions("normal", "agy-session", False),
             )
-            assert sync.wait_for_session_map_entry.await_args.args[0] == "@9"
+            # agy runs SessionStart only after the first prompt, so resume
+            # cannot wait for the session map.
+            sync.wait_for_session_map_entry.assert_not_awaited()
             router.attach_provisioning_target.assert_any_call("claim-1", "@9")
             router.commit_topic_provisioning.assert_called_once_with(
                 "claim-1", window_name="project"
@@ -307,6 +310,7 @@ class TestProviderScopedResumeLaunch:
         provider = MagicMock()
         provider.capabilities.name = "antigravity"
         provider.capabilities.supports_hook = True
+        provider.capabilities.session_start_on_first_prompt = True
         backend = _ResumeBackend()
         store, _service, context = _real_session_context(tmp_path, backend)
         thread_router = ThreadRouter(

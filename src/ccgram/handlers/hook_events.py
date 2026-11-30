@@ -448,6 +448,7 @@ async def dispatch_hook_event(event: HookEvent, client: TelegramClient) -> None:
             | "WorktreeRemove"
             | "PreCompact"
             | "PostCompact"
+            | "PreInvocation"
         ):
             pass  # Not actionable for the bot — SessionStart handled via session_map.json
         case _:
