@@ -133,7 +133,11 @@ def test_provider_hooks_use_supported_async_mode(
         assert len(hooks) == 1
         assert hooks[0]["command"] == _current_hook_command(provider)
         assert hooks[0]["timeout"] == timeout
-        assert hooks[0].get("async", False) is asynchronous
+        # Codex answers SessionStart with the topic-name hint, which it only
+        # reads from a synchronous hook.
+        assert hooks[0].get("async", False) is (
+            asynchronous and not (provider == "codex" and event == "SessionStart")
+        )
         if provider == "gemini":
             assert "--background" in hooks[0]["command"]
         if existing:

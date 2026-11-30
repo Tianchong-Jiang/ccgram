@@ -748,3 +748,33 @@ class TestHandleSessionEnd:
             event = _make_event(event_type="SessionEnd", data={"reason": "logout"})
             await dispatch_hook_event(event, bot)
             mock_enqueue.assert_not_called()
+
+
+class TestHandleTopicName:
+    async def test_pins_display_name_and_renames_topic(self, bindings) -> None:
+        bot = AsyncMock(spec=Bot)
+        with (
+            patch("ccgram.handlers.hook_events.session_manager") as sessions,
+            patch(
+                "ccgram.handlers.hook_events.thread_router.resolve_chat_id",
+                return_value=-100,
+            ),
+            patch("ccgram.handlers.hook_events.sync_topic_name") as sync,
+        ):
+            event = _make_event(event_type="TopicName", data={"name": "Fix login"})
+            await dispatch_hook_event(event, bot)
+
+        sessions.set_display_name.assert_called_once_with("@0", "Fix login")
+        sync.assert_awaited_once_with(bot, -100, 42, "Fix login")
+
+    async def test_unbound_window_changes_nothing(self, bindings) -> None:
+        bindings()
+        with (
+            patch("ccgram.handlers.hook_events.session_manager") as sessions,
+            patch("ccgram.handlers.hook_events.sync_topic_name") as sync,
+        ):
+            event = _make_event(event_type="TopicName", data={"name": "Fix login"})
+            await dispatch_hook_event(event, AsyncMock(spec=Bot))
+
+        sessions.set_display_name.assert_not_called()
+        sync.assert_not_called()

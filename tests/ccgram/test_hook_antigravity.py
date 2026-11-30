@@ -8,8 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from click.testing import CliRunner
 
+from ccgram.cli import cli
 from ccgram.hook import (
+    _TOPIC_NAME_HINT,
     _hook_status,
     _install_hook,
     _uninstall_hook,
@@ -130,6 +133,42 @@ def test_subagent_hooks_do_not_move_the_window(env, monkeypatch, event):
     assert _session_map(state)["ccgram:@0"]["session_id"] == _MAIN_ID
 
 
+def _hook_stdout(monkeypatch, payload: dict[str, object]) -> object:
+    """Run the foreground hook as agy does and parse what it prints."""
+    monkeypatch.setenv("TMUX_PANE", "%0")
+    monkeypatch.setenv("TMUX_SESSION_NAME", "ccgram")
+    for variable in ("HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_PANE_ID"):
+        monkeypatch.delenv(variable, raising=False)
+    tmux = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout="ccgram\t@0\tproject\n", stderr=""
+    )
+    with patch("ccgram.hook.subprocess.run", return_value=tmux):
+        result = CliRunner().invoke(
+            cli, ["hook", "--provider", "antigravity"], input=json.dumps(payload)
+        )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def test_session_start_injects_topic_name_hint(env, monkeypatch):
+    _, brain = env
+    assert _hook_stdout(monkeypatch, _payload("SessionStart", _MAIN_ID, brain)) == {
+        "injectSteps": [{"systemMessage": {"systemMessage": _TOPIC_NAME_HINT}}]
+    }
+
+
+def test_subagent_session_start_gets_no_hint(env, monkeypatch):
+    _, brain = env
+    _run_hook(monkeypatch, _payload("SessionStart", _MAIN_ID, brain))
+    record = brain / _MAIN_ID / ".system_generated" / "subagents"
+    record.mkdir(parents=True)
+    (record / f"{_SUBAGENT_ID}.json").write_text("{}")
+
+    assert (
+        _hook_stdout(monkeypatch, _payload("SessionStart", _SUBAGENT_ID, brain)) == {}
+    )
+
+
 def test_stop_event_keeps_only_safe_fields(env, monkeypatch):
     state, brain = env
     _run_hook(monkeypatch, _payload("Stop", _MAIN_ID, brain))
@@ -167,10 +206,12 @@ def test_install_status_uninstall_keep_other_named_hooks(tmp_path: Path, monkeyp
     settings = json.loads(hooks_file.read_text())
     assert settings["tab-title"] == other["tab-title"]
     assert sorted(settings["ccgram"]) == ["PreInvocation", "SessionStart", "Stop"]
-    for handlers in settings["ccgram"].values():
+    for event, handlers in settings["ccgram"].items():
         (handler,) = handlers
+        # SessionStart answers in the foreground: its reply carries the hint.
         assert handler["command"].endswith(
-            "-m ccgram.main hook --provider antigravity --background"
+            "-m ccgram.main hook --provider antigravity"
+            + ("" if event == "SessionStart" else " --background")
         )
 
     assert _uninstall_hook("antigravity") == 0

@@ -92,6 +92,14 @@ _BACKGROUND_HOOK_PROVIDERS = frozenset({"gemini", "antigravity"})
 _ASYNC_JSON_HOOK_PROVIDERS = frozenset({"codex", "pi"})
 
 
+def _json_hook_is_async(provider_name: str, event_type: str) -> bool:
+    """Codex drops an async hook's reply, so its SessionStart (which carries
+    the topic-name hint) runs synchronously, once per session."""
+    return provider_name in _ASYNC_JSON_HOOK_PROVIDERS and not (
+        provider_name == "codex" and event_type == "SessionStart"
+    )
+
+
 def _installable_events_for(provider_name: str) -> tuple[str, ...]:
     """Pull installable_events from an adapter, asserting it exists."""
     adapter = get_hook_adapter(provider_name)
@@ -110,6 +118,17 @@ _ANTIGRAVITY_HOOK_EVENTS: tuple[str, ...] = _installable_events_for("antigravity
 # agy's hooks.json maps hook names to event lists; ccgram owns this one name.
 _ANTIGRAVITY_HOOK_NAME = "ccgram"
 _ANTIGRAVITY_HOOK_TIMEOUT_SECONDS = 5
+
+# ``ccgram topic name`` lets an agent name its own Telegram topic. The hook
+# tells each agent about it when its session starts.
+_TOPIC_NAME_EVENT = "TopicName"
+_TOPIC_NAME_MAX_WORDS = 3
+_TOPIC_NAME_HINT = (
+    "This session is shown as a Telegram topic. As soon as you know your task, "
+    "name the topic after it in 1-3 words by running `ccgram topic name <words>` "
+    "(for example `ccgram topic name Fix login bug`). Run it again when the task "
+    "changes."
+)
 
 
 def _codex_hooks_file() -> Path:
@@ -140,12 +159,14 @@ def _pi_hooks_file() -> Path:
     return Path.home() / ".pi" / "agent" / "hooks.json"
 
 
-def _current_hook_command(provider_name: str = "claude") -> str:
+def _current_hook_command(
+    provider_name: str = "claude", *, foreground: bool = False
+) -> str:
     """Build the hook command bound to the current Python interpreter."""
     command = f"{shlex.quote(sys.executable)} -m ccgram.main hook"
     if provider_name != "claude":
         command += f" --provider {shlex.quote(provider_name)}"
-    if provider_name in _BACKGROUND_HOOK_PROVIDERS:
+    if provider_name in _BACKGROUND_HOOK_PROVIDERS and not foreground:
         command += " --background"
     return command
 
@@ -285,7 +306,9 @@ def _json_hook_events(
     return (hooks, False) if isinstance(hooks, dict) else None
 
 
-def _hook_entry(provider_name: str, timeout_value: int) -> dict[str, Any]:
+def _hook_entry(
+    provider_name: str, timeout_value: int, event_type: str
+) -> dict[str, Any]:
     """Build a command hook entry for non-Claude providers.
 
     ``timeout_value`` is provider-defined: Pi and Codex hooks.json use seconds,
@@ -299,7 +322,7 @@ def _hook_entry(provider_name: str, timeout_value: int) -> dict[str, Any]:
         "timeout": timeout_value,
     }
     if provider_name in _ASYNC_JSON_HOOK_PROVIDERS:
-        entry["async"] = True
+        entry["async"] = _json_hook_is_async(provider_name, event_type)
     return entry
 
 
@@ -323,10 +346,10 @@ def _install_json_hooks(
     installed_count = 0
     already_count = 0
     predicate = _json_hook_command_predicate(provider_name)
-    replacement: dict[str, Any] = {"command": _current_hook_command(provider_name)}
-    if provider_name in _ASYNC_JSON_HOOK_PROVIDERS:
-        replacement["async"] = True
     for event_type in events:
+        replacement: dict[str, Any] = {"command": _current_hook_command(provider_name)}
+        if provider_name in _ASYNC_JSON_HOOK_PROVIDERS:
+            replacement["async"] = _json_hook_is_async(provider_name, event_type)
         event_hooks = hooks.setdefault(event_type, [])
         if not isinstance(event_hooks, list):
             print(
@@ -338,7 +361,9 @@ def _install_json_hooks(
             _replace_hook_commands(hook_settings, event_type, predicate, replacement)
             already_count += 1
             continue
-        event_hooks.append({"hooks": [_hook_entry(provider_name, timeout_value)]})
+        event_hooks.append(
+            {"hooks": [_hook_entry(provider_name, timeout_value, event_type)]}
+        )
         installed_count += 1
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -499,13 +524,23 @@ def _install_pi_hook() -> int:
 
 
 def _antigravity_hook_definition() -> dict[str, list[dict[str, Any]]]:
-    """Return ccgram's named hook in agy's format (flat handler lists)."""
-    handler = {
-        "type": "command",
-        "command": _current_hook_command("antigravity"),
-        "timeout": _ANTIGRAVITY_HOOK_TIMEOUT_SECONDS,
+    """Return ccgram's named hook in agy's format (flat handler lists).
+
+    SessionStart runs in the foreground because its reply carries the
+    topic-name hint; it fires once per chat, so its wait does not add up.
+    """
+    return {
+        event: [
+            {
+                "type": "command",
+                "command": _current_hook_command(
+                    "antigravity", foreground=event == "SessionStart"
+                ),
+                "timeout": _ANTIGRAVITY_HOOK_TIMEOUT_SECONDS,
+            }
+        ]
+        for event in _ANTIGRAVITY_HOOK_EVENTS
     }
-    return {event: [handler] for event in _ANTIGRAVITY_HOOK_EVENTS}
 
 
 def antigravity_installed_events(settings: dict[str, Any]) -> dict[str, bool]:
@@ -1258,8 +1293,11 @@ def _write_event(
     session_id: str,
     window_key: str,
     data: dict[str, Any],
-) -> None:
-    """Append one JSONL event line to events.jsonl with file locking."""
+) -> bool:
+    """Append one JSONL event line to events.jsonl with file locking.
+
+    Returns False when the line was not written.
+    """
     # Lazy: hook.py runs as `python -m ccgram.hook` from Claude Code on
     # every notification; deferring utils import until an event actually
     # fires keeps the latency-sensitive fast path lean.
@@ -1281,13 +1319,15 @@ def _write_event(
     try:
         with open(events_file, "a") as f:
             if not _acquire_hook_lock(f):
-                return
+                return False
             try:
                 f.write(event_line + "\n")
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
     except OSError:
         logger.exception("Failed to write event to %s", events_file)
+        return False
+    return True
 
 
 def _update_session_map(
@@ -1983,8 +2023,11 @@ def _session_start_replays_from_zero(
 
 def _process_hook_stdin(
     provider_name: str | None = None,
-) -> NormalizedHookEvent | None:
-    """Process an agent hook event from stdin."""
+) -> tuple[NormalizedHookEvent, str] | None:
+    """Process an agent hook event from stdin.
+
+    Returns the event and the session-map key of the window it came from.
+    """
     logger.debug("Processing hook event from stdin")
     try:
         raw_payload = json.load(sys.stdin)
@@ -2101,7 +2144,7 @@ def _process_hook_stdin(
             }
         )
         _write_event(event, normalized.session_id, session_window_key, data)
-        return normalized
+        return normalized, session_window_key
 
     _refresh_session_map_if_stale(
         session_window_key,
@@ -2117,7 +2160,75 @@ def _process_hook_stdin(
         recover_missing=session_window_key.startswith("agterm:"),
     )
     _write_event(event, normalized.session_id, session_window_key, normalized.data)
-    return normalized
+    return normalized, session_window_key
+
+
+def _topic_name_hint(provider_name: str) -> dict[str, Any] | None:
+    """SessionStart reply that tells the agent about ``ccgram topic name``."""
+    match provider_name:
+        case "claude" | "codex":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": _TOPIC_NAME_HINT,
+                }
+            }
+        case "antigravity":
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": _TOPIC_NAME_HINT}}]
+            }
+        case _:
+            return None
+
+
+def _hook_reply(
+    provider_name: str | None,
+    processed: tuple[NormalizedHookEvent, str] | None,
+) -> dict[str, Any] | None:
+    """Return the JSON a hook prints on stdout, or None to print nothing."""
+    if processed is not None:
+        normalized, session_window_key = processed
+        event = normalized.canonical_event_name
+        if event == "SessionStart" and session_window_key.startswith(
+            f"{_ccgram_tmux_session_name()}:"
+        ):
+            hint = _topic_name_hint(normalized.provider_name)
+            if hint is not None:
+                return hint
+        if normalized.provider_name == "codex" and event == "Stop":
+            return {}
+    if provider_name == "antigravity":
+        return {}  # agy reads every hook's stdout as a JSON object.
+    return None
+
+
+def request_topic_name(words: tuple[str, ...]) -> str:
+    """Ask the bot to rename the topic of the agent window this command runs in."""
+    name = " ".join(" ".join(words).split())
+    if not 1 <= len(name.split()) <= _TOPIC_NAME_MAX_WORDS:
+        raise ValueError(
+            f"Give 1-{_TOPIC_NAME_MAX_WORDS} words for the topic name, got {name!r}"
+        )
+    pane = os.environ.get("TMUX_PANE", "")
+    if not pane:
+        raise RuntimeError("Run this inside a CCGram agent window (no TMUX_PANE)")
+    resolved = _resolve_window_id(pane)
+    if resolved is None:
+        raise RuntimeError(f"tmux could not resolve pane {pane}")
+    session_window_key = resolved[0]
+    tmux_session = _ccgram_tmux_session_name()
+    if not session_window_key.startswith(f"{tmux_session}:"):
+        raise RuntimeError(
+            f"This window is not in CCGram's tmux session {tmux_session!r}"
+        )
+    session_id = _read_session_map_entry(session_window_key).get("session_id")
+    if not session_id:
+        raise RuntimeError(f"No agent session is linked to {session_window_key} yet")
+    if not _write_event(
+        _TOPIC_NAME_EVENT, session_id, session_window_key, {"name": name}
+    ):
+        raise RuntimeError("Could not write the request to CCGram's event log")
+    return f"Asked CCGram to name this topic: {name}"
 
 
 def _configure_hook_logging() -> None:
@@ -2197,10 +2308,6 @@ def hook_main(
             print("{}")  # agy reads every hook's stdout as a JSON object.
         return
 
-    normalized = _process_hook_stdin(provider_name)
-    if (
-        normalized
-        and normalized.provider_name == "codex"
-        and (normalized.canonical_event_name == "Stop")
-    ):
-        print("{}")
+    reply = _hook_reply(provider_name, _process_hook_stdin(provider_name))
+    if reply is not None:
+        print(json.dumps(reply))

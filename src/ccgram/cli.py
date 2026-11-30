@@ -412,7 +412,23 @@ def devices_revoke_cmd(device_id: str) -> None:
 
 @cli.group("topic")
 def topic_cmd() -> None:
-    """Inspect or change explicit terminal selection for Telegram topics."""
+    """Name Telegram topics, or inspect or change their terminal selection."""
+
+
+@topic_cmd.command("name")
+@click.argument("words", nargs=-1, required=True)
+def topic_name_cmd(words: tuple[str, ...]) -> None:
+    """Name this agent window's Telegram topic in 1-3 WORDS.
+
+    Run it from inside the agent's own window.
+    """
+    # Lazy: hook.py holds the window lookup and event log the bot reads.
+    from .hook import request_topic_name
+
+    try:
+        click.echo(request_topic_name(words))
+    except (ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _run_topic_command(action: str, target: str | None) -> None:

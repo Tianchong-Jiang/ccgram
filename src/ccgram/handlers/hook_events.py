@@ -16,6 +16,7 @@ from . import topic_pause
 from ..telegram_client import DeliveryWithdrawnError
 from ..claude_task_state import classify_wait_message, claude_task_state
 from ..providers.base import HookEvent
+from ..session import session_manager
 from ..session_lifecycle import session_lifecycle
 from ..multiplexer.base import canonical_window_id
 from ..session_map import (
@@ -36,7 +37,7 @@ from .interactive import (
 )
 from .messaging_pipeline.message_queue import enqueue_status_update
 from .polling.polling_state import reset_window_polling_state
-from .status.topic_emoji import update_topic_emoji
+from .status.topic_emoji import sync_topic_name, update_topic_emoji
 
 
 logger = structlog.get_logger()
@@ -417,7 +418,28 @@ async def _handle_task_completed(event: HookEvent, client: TelegramClient) -> No
         )
 
 
-async def dispatch_hook_event(event: HookEvent, client: TelegramClient) -> None:
+async def _handle_topic_name(event: HookEvent, client: TelegramClient) -> None:
+    """Rename a topic to the name its agent chose with ``ccgram topic name``.
+
+    The name is pinned as the window's display name, which titles the topic;
+    the tmux window keeps its own name.
+    """
+    name = event.data["name"]
+    for user_id, thread_id, window_id in _resolve_users_for_window_key(
+        event.window_key
+    ):
+        session_manager.set_display_name(window_id, name)
+        chat_id = thread_router.resolve_chat_id(user_id, thread_id)
+        await sync_topic_name(client, chat_id, thread_id, name)
+        logger.info(
+            "Agent named its topic: window %s → %r (thread=%d)",
+            window_id,
+            name,
+            thread_id,
+        )
+
+
+async def dispatch_hook_event(event: HookEvent, client: TelegramClient) -> None:  # noqa: C901
     """Route hook events to appropriate handlers."""
     match event.event_type:
         case "Notification":
@@ -436,6 +458,8 @@ async def dispatch_hook_event(event: HookEvent, client: TelegramClient) -> None:
             await _handle_teammate_idle(event, client)
         case "TaskCompleted":
             await _handle_task_completed(event, client)
+        case "TopicName":
+            await _handle_topic_name(event, client)
         case (
             "SessionStart"
             | "UserPromptSubmit"
