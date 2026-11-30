@@ -736,21 +736,19 @@ async def test_action_uses_agent_submission_or_raw_shell_input(
 
 
 @pytest.mark.parametrize(
-    "text,expected",
+    "text,expected,pasted",
     [
-        ("hello", [("i", False, True), ("hello", False, True), ("", True, False)]),
+        ("hello", [("i", False, True), ("", True, False)], b"hello"),
         (
             "!ls",
-            [
-                ("i", False, True),
-                ("!", False, True),
-                ("ls", False, True),
-                ("", True, False),
-            ],
+            [("i", False, True), ("!", False, True), ("", True, False)],
+            b"ls",
         ),
     ],
 )
-async def test_tmux_safe_message_stays_on_pinned_pane(monkeypatch, text, expected):
+async def test_tmux_safe_message_stays_on_pinned_pane(
+    monkeypatch, text, expected, pasted
+):
     manager = TmuxManager.__new__(TmuxManager)
     pane, other = MagicMock(), MagicMock()
     pane.pane_id, other.pane_id = "%1", "%2"
@@ -765,13 +763,20 @@ async def test_tmux_safe_message_stays_on_pinned_pane(monkeypatch, text, expecte
     notify_vim_insert_seen("@1")
     sleeps = AsyncMock()
     monkeypatch.setattr("ccgram.multiplexer.tmux.asyncio.sleep", sleeps)
+    load_buffer = MagicMock()
+    monkeypatch.setattr("ccgram.multiplexer.tmux.subprocess.run", load_buffer)
     try:
         assert await manager.send_to_pane("%1", text, window_id="@1", raw=False)
         assert pane.send_keys.call_args_list == [
             call(value, enter=enter, literal=literal)
             for value, enter, literal in expected
         ]
+        assert load_buffer.call_args.kwargs["input"] == pasted
+        pane.cmd.assert_called_once_with(
+            "paste-buffer", "-d", "-p", "-r", "-b", "ccgram-%1"
+        )
         other.send_keys.assert_not_called()
+        other.cmd.assert_not_called()
         assert call(0.5) in sleeps.await_args_list
     finally:
         reset_vim_state()

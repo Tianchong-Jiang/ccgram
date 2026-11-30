@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -188,11 +188,22 @@ class TestSendLiteralVimIntegration:
                 manager, "_ensure_vim_insert_mode", new_callable=AsyncMock
             ) as vim_check,
             patch.object(manager, "_pane_send", return_value=True),
+            patch.object(manager, "_pane_paste", return_value=True),
             patch("ccgram.multiplexer.tmux.asyncio.sleep", new_callable=AsyncMock),
         ):
             result = await manager._send_literal_then_enter("@1", "hello")
         assert result is True
         vim_check.assert_awaited_once_with("@1")
+
+    async def test_text_is_pasted_then_enter_is_sent(self, manager):
+        with (
+            patch.object(manager, "_pane_send", return_value=True) as send,
+            patch.object(manager, "_pane_paste", return_value=True) as paste,
+            patch("ccgram.multiplexer.tmux.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await manager._send_literal_then_enter("@1", "hello")
+        paste.assert_called_once_with("@1", "hello")
+        assert send.call_args_list == [call("@1", "", enter=True, literal=False)]
 
     async def test_per_window_lock_serializes_sends(self, manager):
         """Concurrent sends to the same window are serialized by lock."""
@@ -208,6 +219,7 @@ class TestSendLiteralVimIntegration:
                 manager, "_ensure_vim_insert_mode", side_effect=slow_vim_check
             ),
             patch.object(manager, "_pane_send", return_value=True),
+            patch.object(manager, "_pane_paste", return_value=True),
             patch("ccgram.multiplexer.tmux.asyncio.sleep", new_callable=AsyncMock),
         ):
             await asyncio.gather(

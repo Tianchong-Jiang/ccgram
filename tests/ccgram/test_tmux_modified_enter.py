@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -19,3 +19,17 @@ def test_modified_enter_preserves_editor_newlines(
     pane = MagicMock()
     TmuxManager._send_pane_input(pane, text, enter=False, literal=literal)
     pane.send_keys.assert_called_once_with(expected, enter=False, literal=wire_literal)
+
+
+def test_paste_delivers_text_as_one_bracketed_paste():
+    pane = MagicMock(pane_id="%3")
+    with patch("ccgram.multiplexer.tmux.subprocess.run") as run:
+        TmuxManager._paste_pane_input(pane, "line one\nline two")
+    run.assert_called_once_with(
+        ["tmux", "load-buffer", "-b", "ccgram-%3", "-"],
+        input=b"line one\nline two",
+        check=True,
+    )
+    pane.cmd.assert_called_once_with(
+        "paste-buffer", "-d", "-p", "-r", "-b", "ccgram-%3"
+    )

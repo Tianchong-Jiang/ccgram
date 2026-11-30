@@ -941,6 +941,40 @@ class TmuxManager:
             text, literal = "\x1b[13;2u", True
         pane.send_keys(text, enter=enter, literal=literal)
 
+    @staticmethod
+    def _paste_pane_input(pane: libtmux.Pane, text: str) -> None:
+        # One bracketed paste (-p; markers only if the app enabled mode 2004).
+        # Typed fast, a long message looks like a paste to TUIs that guess
+        # pastes from key timing (Codex), and they swallow the Enter after it.
+        # -r keeps newlines as LF, the same bytes ``send-keys -l`` sends.
+        buffer = f"ccgram-{pane.pane_id}"
+        subprocess.run(
+            ["tmux", "load-buffer", "-b", buffer, "-"],
+            input=text.encode(),
+            check=True,
+        )
+        pane.cmd("paste-buffer", "-d", "-p", "-r", "-b", buffer)
+
+    def _target_pane(self, window_id: str, pane_id: str | None) -> libtmux.Pane | None:
+        """Return the specified pane, or the window's active pane when omitted."""
+        session = self.get_session()
+        if not session:
+            logger.debug("No tmux session found")
+            return None
+        window = session.windows.get(window_id=window_id, default=None)
+        if not window:
+            logger.debug("Window %s not found", window_id)
+            return None
+        pane = (
+            self._find_pane(pane_id, session, window_id=window_id)
+            if pane_id
+            else window.active_pane
+        )
+        if not pane:
+            logger.debug("No active pane in window %s", window_id)
+            return None
+        return pane
+
     def _pane_send(
         self,
         window_id: str,
@@ -951,27 +985,28 @@ class TmuxManager:
         pane_id: str | None = None,
     ) -> bool:
         """Send keys to the specified pane, or the active pane when omitted."""
-        session = self.get_session()
-        if not session:
-            logger.debug("No tmux session found")
-            return False
         try:
-            window = session.windows.get(window_id=window_id, default=None)
-            if not window:
-                logger.debug("Window %s not found", window_id)
-                return False
-            pane = (
-                self._find_pane(pane_id, session, window_id=window_id)
-                if pane_id
-                else window.active_pane
-            )
+            pane = self._target_pane(window_id, pane_id)
             if not pane:
-                logger.debug("No active pane in window %s", window_id)
                 return False
             self._send_pane_input(pane, chars, enter=enter, literal=literal)
             return True
         except _TmuxError:
             logger.exception("Failed to send keys to window %s", window_id)
+            return False
+
+    def _pane_paste(
+        self, window_id: str, text: str, *, pane_id: str | None = None
+    ) -> bool:
+        """Paste text into the specified pane, or the active pane when omitted."""
+        try:
+            pane = self._target_pane(window_id, pane_id)
+            if not pane:
+                return False
+            self._paste_pane_input(pane, text)
+            return True
+        except _TmuxError:
+            logger.exception("Failed to paste into window %s", window_id)
             return False
 
     async def _ensure_vim_insert_mode(
@@ -1028,8 +1063,9 @@ class TmuxManager:
     async def _send_literal_then_enter(
         self, window_id: str, text: str, *, pane_id: str | None = None
     ) -> bool:
-        """Send literal text followed by Enter with a delay.
+        """Paste text, then send Enter after a delay.
 
+        The text goes in as one bracketed paste (see ``_paste_pane_input``).
         Claude Code's TUI sometimes interprets a rapid-fire Enter
         (arriving in the same input batch as the text) as a newline
         rather than submit.  A 500ms gap lets the TUI process the
@@ -1063,17 +1099,12 @@ class TmuxManager:
             if rest:
                 await asyncio.sleep(1.0)
                 if not await asyncio.to_thread(
-                    self._pane_send,
-                    window_id,
-                    rest,
-                    enter=False,
-                    literal=True,
-                    **pane_args,
+                    self._pane_paste, window_id, rest, **pane_args
                 ):
                     return False
         else:
             if not await asyncio.to_thread(
-                self._pane_send, window_id, text, enter=False, literal=True, **pane_args
+                self._pane_paste, window_id, text, **pane_args
             ):
                 return False
         await asyncio.sleep(0.5)
