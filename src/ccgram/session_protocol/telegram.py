@@ -105,6 +105,7 @@ class TelegramSessionAdapter:
         pane_id: str | None = None,
         submit: bool = True,
         terminal_input: bool = False,
+        interrupt_running: bool = False,
         action_id: str | None = None,
         expected_prompt: str | None = None,
         expected_binding_version: int | None = None,
@@ -120,10 +121,15 @@ class TelegramSessionAdapter:
                 expected_binding_version=expected_binding_version,
                 internal=True,
             )
+        data: dict[str, Any] = {"text": text}
+        if submit:
+            data["dismissRequest"] = True
+            if interrupt_running:
+                data["interruptRunning"] = True
         return await self._execute(
             window_id,
             "message.send" if submit else "terminal.paste",
-            {"text": text, **({"dismissRequest": True} if submit else {})},
+            data,
             action_id=action_id,
             pane_id=pane_id,
             expected_prompt=expected_prompt,

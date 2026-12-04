@@ -700,11 +700,15 @@ def _antigravity_tool_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
     for call in calls:
         if not isinstance(call, dict):
             continue
-        call_id = str(
-            call.get("id") or call.get("tool_call_id") or call.get("name") or ""
-        )
+        call_id = call.get("id") or call.get("tool_call_id")
+        if not call_id:
+            # Recent Antigravity transcripts record some calls and results
+            # without a correlation ID. A tool name cannot pair them.
+            continue
         parts.append(
-            _tool(call_id, str(call.get("name") or "unknown"), call.get("input", {}))
+            _tool(
+                str(call_id), str(call.get("name") or "unknown"), call.get("input", {})
+            )
         )
     return parts
 

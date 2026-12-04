@@ -167,6 +167,9 @@ async def test_origin_aware_send_reserves_before_terminal_injection() -> None:
         True,
         "ok",
     )
+    adapter.send_text.assert_awaited_once_with(
+        "@1", "hello", submit=True, interrupt_running=True, action_id=None
+    )
 
 
 @pytest.mark.asyncio

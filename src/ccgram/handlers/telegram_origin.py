@@ -128,6 +128,7 @@ async def send_telegram_to_window(
             window_id,
             text,
             submit=True,
+            interrupt_running=True,
             action_id=action_id,
         )
         return success, message

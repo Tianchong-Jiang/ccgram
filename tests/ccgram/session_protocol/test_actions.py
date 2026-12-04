@@ -167,6 +167,7 @@ async def test_mobile_input_waits_for_telegram_session_lock(service, backend):
         {"id": "not-uuid"},
         {"data": {"text": ""}},
         {"data": {"text": "hi", "dismissRequest": "yes"}},
+        {"data": {"text": "hi", "interruptRunning": "yes"}},
         {"kind": "terminal.key", "data": {"keys": ["; rm -rf"]}},
         {"kind": "terminal.key", "data": {"keys": []}},
         {

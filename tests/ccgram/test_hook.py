@@ -1241,6 +1241,32 @@ class TestNestedSessionDetection:
         monkeypatch.setattr("os.getpid", lambda: 99999)
         assert _is_nested_session("/dev/ttys005") is False
 
+    def test_codex_under_agy_pane_is_nested(self, monkeypatch) -> None:
+        snapshot = {
+            3496242: (1, 3496242, "Ss", "bash"),
+            3499385: (3496242, 3499385, "Sl+", "agy"),
+            3733204: (3499385, 3499385, "Sl", "python3"),
+            3733300: (3733204, 3499385, "Sl", "node"),
+            3733310: (3733300, 3499385, "Sl", "codex"),
+            99999: (3733310, 3499385, "S+", "python"),
+        }
+        monkeypatch.setattr("ccgram.hook._ps_snapshot", lambda: snapshot)
+        monkeypatch.setattr("ccgram.hook._foreground_pgid_on_tty", lambda *_: 3499385)
+        monkeypatch.setattr("os.getpid", lambda: 99999)
+        assert _is_nested_session("/dev/pts/12") is True
+
+    def test_primary_node_wrapped_codex_is_not_nested(self, monkeypatch) -> None:
+        snapshot = {
+            1068552: (1, 1068552, "Ss", "bash"),
+            1068727: (1068552, 1068727, "Sl+", "node"),
+            1068768: (1068727, 1068727, "Sl+", "codex"),
+            99999: (1068768, 1068727, "S+", "python"),
+        }
+        monkeypatch.setattr("ccgram.hook._ps_snapshot", lambda: snapshot)
+        monkeypatch.setattr("ccgram.hook._foreground_pgid_on_tty", lambda *_: 1068727)
+        monkeypatch.setattr("os.getpid", lambda: 99999)
+        assert _is_nested_session("/dev/pts/5") is False
+
     def test_closest_claude_ancestor_picks_nearest(self) -> None:
         snapshot = {
             7818: (1, 7818, "Ss", "fish"),

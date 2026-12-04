@@ -16,7 +16,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 import structlog
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter
 from telegram.ext import AIORateLimiter
 
 logger = structlog.get_logger()
@@ -50,6 +50,7 @@ def interactive_priority() -> Any:
 _RETRY_BACKOFF_BASE_SECONDS = 1.0
 _MAX_RETRY_BACKOFF_SECONDS = 8.0
 _RETRY_JITTER_MAX_SECONDS = 1.0
+_MESSAGE_DELIVERY_ENDPOINTS = {"editMessageText", "sendMessage"}
 # Interactive waiters are served first, but a sustained burst cannot starve
 # background delivery: once four interactive releases in a row have been
 # served, the next release serves one waiting background request. At the
@@ -248,11 +249,19 @@ class CCGramAIORateLimiter(AIORateLimiter):
         for retry in range(max_retries + 1):
             try:
                 return await run_request()
-            except RetryAfter as exc:
-                retry_after = retry_after_seconds(exc)
+            except (RetryAfter, NetworkError) as exc:
+                flood_control = isinstance(exc, RetryAfter)
+                if not flood_control and (
+                    endpoint not in _MESSAGE_DELIVERY_ENDPOINTS
+                    or isinstance(exc, BadRequest)
+                ):
+                    raise
+                # A timed-out send may have reached Telegram. Transcript
+                # delivery is at least once and needs a confirmed receipt.
+                retry_after = retry_after_seconds(exc) if flood_control else 0.0
                 if retry == max_retries:
                     logger.warning(
-                        "Telegram rate limit persisted; returning request to caller",
+                        "Telegram request retry budget exhausted",
                         endpoint=endpoint,
                         attempts=retry + 1,
                         retry_after_seconds=retry_after,
@@ -266,7 +275,9 @@ class CCGramAIORateLimiter(AIORateLimiter):
                 jitter = random.uniform(0, _RETRY_JITTER_MAX_SECONDS)
                 retry_in = retry_after + backoff + jitter
                 logger.warning(
-                    "Telegram rate limited; retrying later",
+                    "Telegram rate limited; retrying later"
+                    if flood_control
+                    else "Telegram message delivery interrupted; retrying",
                     endpoint=endpoint,
                     retry=retry + 1,
                     max_retries=max_retries,

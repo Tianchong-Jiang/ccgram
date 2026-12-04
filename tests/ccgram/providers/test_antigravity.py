@@ -283,6 +283,26 @@ class TestCanonicalAntigravityTranscript:
             ("call-inc", "file1.py\nfile2.py", False),
         )
 
+    def test_calls_without_ids_do_not_hold_delivery_checkpoint(self):
+        entries = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file", "args": {"path": "README.md"}}],
+            },
+            {"type": "GENERIC", "status": "DONE", "content": "File contents"},
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Done."},
+        ]
+
+        records, state = parse_records(
+            [SourceEntry(offset, entry) for offset, entry in enumerate(entries)],
+            "antigravity",
+        )
+
+        assert state.pending_tools == {}
+        assert len(records) == 1
+        assert records[0][1].parts[0]["text"] == "Done."
+
     def test_malformed_entries_are_ignored_safely(self):
         records, _ = parse_records(
             [

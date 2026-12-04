@@ -736,6 +736,218 @@ async def test_action_uses_agent_submission_or_raw_shell_input(
 
 
 @pytest.mark.parametrize(
+    "mode, expected_keys, error",
+    [
+        ("idle", ["priority"], ""),
+        ("idle_with_tasks", ["priority"], ""),
+        ("idle_with_subagent", ["priority"], ""),
+        ("idle_with_wrapped_task", ["priority"], ""),
+        ("busy", ["Escape", "priority"], ""),
+        ("survey", ["0", "priority"], ""),
+        ("busy_then_survey", ["Escape", "0", "priority"], ""),
+        ("stuck_survey", ["0"], "ready prompt"),
+        ("stuck", ["Escape"], "ready prompt"),
+        ("unrecognized_dialog", [], "ready prompt"),
+        ("bordered_dialog", [], "ready prompt"),
+        ("draft", [], "ready prompt"),
+        ("changed", ["Escape"], "Foreground process changed"),
+    ],
+)
+async def test_priority_telegram_prompt_verifies_antigravity_interrupt(
+    mux, store, mode, expected_keys, error
+):
+    border = "─" * 80
+    composer = f"{border}\n>\n{border}\n"
+    tasks = f"  ● [03:57:42] background task running\n{border}\n"
+    subagent = (
+        "  ● Agent(self: Drive Data Archiver) · Gemini 4 Neon  working · 1m49s\n"
+        f"{border}\n"
+    )
+    wrapped_task = (
+        f"  ● [03:57:42] long command line\n    wrapped continuation line\n{border}\n"
+    )
+    status = "    auto · Gemini 4 Neon · xhigh · 4 task(s)"
+    footer = f"? for shortcuts{status}"
+    idle = f"{composer}{footer}"
+    busy = f"{composer}{tasks}esc to cancel{status}"
+    survey = (
+        "  How's the CLI experience so far? Help us improve:\n"
+        "  [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+        f"{footer}"
+    )
+    mux.foreground.return_value = ForegroundInfo(23, 23, ["agy"], "/tmp")
+    mux.capture_pane_by_id.return_value = {
+        "idle": idle,
+        "idle_with_tasks": f"{composer}{tasks}{footer}",
+        "idle_with_subagent": f"{composer}{subagent}{footer}",
+        "idle_with_wrapped_task": f"{composer}{wrapped_task}{footer}",
+        "busy": busy,
+        "busy_then_survey": busy,
+        "survey": survey,
+        "stuck_survey": survey,
+        "stuck": busy,
+        "unrecognized_dialog": (
+            f"{composer}Grant access?\n[1] Approve  [0] Skip\n{footer}"
+        ),
+        "bordered_dialog": (
+            f"{composer}Grant access?\n[1] Approve  [0] Skip\n{border}\n{footer}"
+        ),
+        "draft": f"{composer.replace('>\n', '> an unsent draft\n')}{footer}",
+        "changed": busy,
+    }[mode]
+
+    async def send(pane, text, **kwargs):
+        assert pane == "%1" and kwargs["window_id"] == "@1"
+        if text == "Escape":
+            if mode == "busy":
+                mux.capture_pane_by_id.return_value = idle
+            if mode == "busy_then_survey":
+                mux.capture_pane_by_id.return_value = survey
+            if mode == "changed":
+                mux.foreground.return_value = ForegroundInfo(24, 24, ["agy"], "/tmp")
+        if text == "0" and mode != "stuck_survey":
+            mux.capture_pane_by_id.return_value = idle
+        return True
+
+    mux.send_to_pane.side_effect = send
+    service = LocalSessionService(MultiplexerSessionBackend(mux, "/tmp"), store)
+    adapter = adapter_for({"session_service": service})
+    with patch("ccgram.session_protocol.backend.asyncio.sleep", new_callable=AsyncMock):
+        result = await adapter.send_text("@1", "priority", interrupt_running=True)
+
+    assert [
+        record.args[1] for record in mux.send_to_pane.await_args_list
+    ] == expected_keys
+    if error:
+        assert not result[0] and error in result[1]
+    else:
+        assert result == (True, "Sent")
+
+
+async def test_priority_telegram_interrupts_codex_even_without_the_spinner(
+    mux, store, tmp_path, monkeypatch
+):
+    transcript = tmp_path / "codex.jsonl"
+    transcript.write_text(
+        '{"type":"event_msg","payload":{"type":"task_started","turn_id":"first"}}\n',
+    )
+    identity = identity_state.get_identity("@1")
+    assert identity is not None
+    monkeypatch.setattr(
+        identity_state,
+        "get_identity",
+        lambda _: replace(identity, provider_name="codex", transcript_path=transcript),
+    )
+    mux.foreground.return_value = ForegroundInfo(23, 23, ["codex"], "/tmp")
+    mux.capture_pane_by_id.return_value = (
+        "The earlier reply explained how to use esc to interrupt.\n"
+        "\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m"
+    )
+
+    async def send(_pane, text, **_kwargs):
+        if text == "C-c":
+            with transcript.open("a") as handle:
+                handle.write(
+                    '{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"first"}}\n'
+                )
+        return True
+
+    mux.send_to_pane.side_effect = send
+    service = LocalSessionService(MultiplexerSessionBackend(mux, "/tmp"), store)
+    adapter = adapter_for({"session_service": service})
+    assert await adapter.send_text("@1", "priority", interrupt_running=True) == (
+        True,
+        "Sent",
+    )
+    assert await adapter.send_text("@1", "already idle", interrupt_running=True) == (
+        True,
+        "Sent",
+    )
+    assert [record.args[1] for record in mux.send_to_pane.await_args_list] == [
+        "C-c",
+        "priority",
+        "already idle",
+    ]
+
+
+@pytest.mark.parametrize(
+    "screen, expected_ok",
+    [
+        # tmux merges reset + bold (\x1b[0;1m) when the preceding line leaves dim active.
+        (
+            "\x1b[2m  Worked for 2m 49s • 4:05 PM\n"
+            "\x1b[0;1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n"
+            "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts",
+            True,
+        ),
+        # Scrollback user turn uses bold+dim (\x1b[1;2m); live empty composer has no placeholder.
+        (
+            "\x1b[1;2m\x1b[38;2;238;238;238m› \x1b[0m\x1b[38;2;238;238;238mold prompt\x1b[39m\n"
+            "\x1b[0;1m›\x1b[0m ",
+            True,
+        ),
+        # Truecolor draft text (\x1b[38;2;...) must not confuse RGB's "2" with SGR dim.
+        (
+            "\x1b[0;1m›\x1b[0m \x1b[38;2;238;238;238munsent draft\x1b[39m",
+            False,
+        ),
+        # Plain non-bold › in scrollback alone is not an active composer.
+        ("› quoted text without bold composer", False),
+    ],
+)
+async def test_priority_telegram_parses_codex_sgr_prompt_state(
+    mux, store, tmp_path, monkeypatch, screen, expected_ok
+):
+    transcript = tmp_path / "codex.jsonl"
+    transcript.write_text(
+        '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}\n',
+    )
+    identity = identity_state.get_identity("@1")
+    assert identity is not None
+    monkeypatch.setattr(
+        identity_state,
+        "get_identity",
+        lambda _: replace(identity, provider_name="codex", transcript_path=transcript),
+    )
+    mux.foreground.return_value = ForegroundInfo(23, 23, ["codex"], "/tmp")
+    mux.capture_pane_by_id.return_value = screen
+    service = LocalSessionService(MultiplexerSessionBackend(mux, "/tmp"), store)
+    adapter = adapter_for({"session_service": service})
+
+    ok, msg = await adapter.send_text("@1", "hello", interrupt_running=True)
+    assert ok is expected_ok
+    if expected_ok:
+        assert msg == "Sent"
+        assert [r.args[1] for r in mux.send_to_pane.await_args_list] == ["hello"]
+    else:
+        assert "ready prompt" in msg
+        mux.send_to_pane.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "screen, expected_ok",
+    [
+        ("❯", True),
+        ('\x1b[1m❯\x1b[0m \x1b[2mTry "fix the bug"\x1b[0m', True),
+        ("\x1b[1m❯\x1b[0m unsent draft", False),
+    ],
+)
+async def test_priority_telegram_allows_claude_dim_placeholder_only(
+    mux, store, screen, expected_ok
+):
+    mux.foreground.return_value = ForegroundInfo(23, 23, ["claude"], "/tmp")
+    mux.capture_pane_by_id.return_value = screen
+    service = LocalSessionService(MultiplexerSessionBackend(mux, "/tmp"), store)
+    adapter = adapter_for({"session_service": service})
+
+    ok, msg = await adapter.send_text("@1", "hello", interrupt_running=True)
+    assert ok is expected_ok
+    if not expected_ok:
+        assert "ready prompt" in msg
+        mux.send_to_pane.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
     "text,expected,pasted",
     [
         ("hello", [("i", False, True), ("", True, False)], b"hello"),

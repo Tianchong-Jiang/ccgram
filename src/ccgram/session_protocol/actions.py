@@ -101,8 +101,9 @@ def _validate_data(kind: str, data: dict[str, Any]) -> None:
 
 
 def _validate_message(data: dict[str, Any]) -> None:
-    if "dismissRequest" in data and type(data["dismissRequest"]) is not bool:
-        raise ProtocolError(400, "invalid_request", "dismissRequest must be boolean")
+    for flag in ("dismissRequest", "interruptRunning"):
+        if flag in data and type(data[flag]) is not bool:
+            raise ProtocolError(400, "invalid_request", f"{flag} must be boolean")
     files = data.get("files", [])
     if (
         not isinstance(files, list)
@@ -522,6 +523,8 @@ class ActionExecutor:
                     409, "request_open", "Request changed during dismissal"
                 )
             self.service.requests.close(session_id, "dismissed")
+        if action.data.get("interruptRunning"):
+            await backend.prepare_priority_input(target)
         text = self.service.uploads.message_text(
             action.data["text"], action.data.get("files", [])
         )

@@ -40,6 +40,7 @@ from .commands import (
 from .file_handler import handle_document_message, handle_photo_message
 from .inline import inline_query_handler, unsupported_content_handler
 from .live import live_command, panes_command, screenshot_command
+from .lor_bridge import register_lor
 from .messaging_pipeline import toolcalls_command, verbose_command
 from .last_reply import last_command
 from .recovery import restore_command, resume_command
@@ -100,6 +101,7 @@ def register_all(
     Pi menu replies are literal input, even if Telegram marks them as commands.
     Otherwise explicit commands precede the COMMAND fallback and ordinary TEXT.
     """
+    register_lor(application, group_filter)
     application.add_handler(
         MessageHandler(filters.TEXT & group_filter & _MenuReplyFilter(), text_handler)
     )

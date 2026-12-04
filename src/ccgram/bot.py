@@ -31,6 +31,7 @@ from . import bootstrap
 from .config import config
 from .handlers.inline import inline_query_handler, unsupported_content_handler
 from .handlers.commands import commands_command, toolbar_command
+from .handlers.lor_bridge import start_lor, stop_lor
 from .handlers.messaging_pipeline import toolcalls_command, verbose_command
 from .handlers.messaging_pipeline.message_sender import safe_reply
 from .handlers.recovery.history import history_command
@@ -203,6 +204,7 @@ _group_filter: filters.BaseFilter = (
 async def post_init(application: Application) -> None:
     """Run the post_init wiring sequence — see ``bootstrap.bootstrap_application``."""
     await bootstrap.bootstrap_application(application)
+    start_lor(application)
 
 
 async def _send_shutdown_notification(application: Application) -> None:
@@ -241,6 +243,7 @@ async def post_stop(application: Application) -> None:
     go through the signal handler.
     """
     arm_shutdown_watchdog()
+    await stop_lor(application)
     await bootstrap.stop_delivery_runtime()
     await _send_shutdown_notification(application)
 

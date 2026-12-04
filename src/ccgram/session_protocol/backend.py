@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import re
 import socket
 from subprocess import TimeoutExpired
 from dataclasses import dataclass, replace
@@ -41,6 +43,155 @@ logger = logging.getLogger(__name__)
 _CREATION_UNCONFIRMED = (
     "Could not confirm session creation; inspect the terminal before retrying"
 )
+_INTERRUPT_KEYS = {
+    "antigravity": "Escape",
+    "claude": "Escape",
+    "codex": "C-c",
+    "gemini": "C-c",
+}
+_PRIORITY_POLL_ATTEMPTS = 25
+_PRIORITY_POLL_INTERVAL_S = 0.2
+_SGR_BOLD = 1
+_SGR_DIM = 2
+_SGR_RESET_INTENSITY = frozenset({0, 22})
+_SGR_EXTENDED_COLOR = frozenset({38, 48, 58})
+_MIN_BORDER_WIDTH = 10
+_COMPOSER_HEIGHT = 3
+_ANSI_TOKEN_RE = re.compile(
+    r"\x1b\[([0-9:;?]*)([@-~])"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+)
+
+
+def _apply_sgr(params_text: str, bold: bool, dim: bool) -> tuple[bool, bool]:
+    """Update ECMA-48 bold/dim state from one CSI SGR parameter string."""
+    if not params_text:
+        return False, False
+    tokens = params_text.split(";")
+    index = 0
+    while index < len(tokens):
+        head = tokens[index].partition(":")[0]
+        code = int(head) if head.isdigit() else 0
+        if code in _SGR_RESET_INTENSITY:
+            bold = False
+            dim = False
+        elif code == _SGR_BOLD:
+            bold = True
+        elif code == _SGR_DIM:
+            dim = True
+        elif code in _SGR_EXTENDED_COLOR and ":" not in tokens[index]:
+            # Skip extended color payloads (5;n or 2;r;g;b) so RGB channel values
+            # like 1 or 2 are never mistaken for bold/dim attributes.
+            if index + 1 < len(tokens):
+                mode = tokens[index + 1]
+                if mode == "5":
+                    index += 2
+                elif mode == "2":
+                    index += 4
+        index += 1
+    return bold, dim
+
+
+def _styled_lines(screen: str) -> list[list[tuple[str, bool, bool]]]:
+    """Parse tmux ANSI output into lines of ``(char, bold, dim)`` cells."""
+    bold = False
+    dim = False
+    result: list[list[tuple[str, bool, bool]]] = []
+    for raw_line in screen.rstrip().splitlines():
+        cells: list[tuple[str, bool, bool]] = []
+        pos = 0
+        for match in _ANSI_TOKEN_RE.finditer(raw_line):
+            for ch in raw_line[pos : match.start()]:
+                cells.append((ch, bold, dim))
+            params, final = match.group(1), match.group(2)
+            if final == "m" and params is not None and "?" not in params:
+                bold, dim = _apply_sgr(params, bold, dim)
+            pos = match.end()
+        for ch in raw_line[pos:]:
+            cells.append((ch, bold, dim))
+        result.append(cells)
+    return result
+
+
+def _plain_screen(styled: list[list[tuple[str, bool, bool]]]) -> str:
+    return "\n".join("".join(ch for ch, _, _ in line) for line in styled)
+
+
+def _prompt_line_empty(
+    styled: list[list[tuple[str, bool, bool]]],
+    prompt_char: str,
+    *,
+    require_bold_not_dim: bool,
+) -> bool:
+    """Return True if the bottom-most active composer prompt has no non-dim text."""
+    for line in reversed(styled):
+        first = next(
+            (idx for idx, (ch, _, _) in enumerate(line) if not ch.isspace()),
+            None,
+        )
+        if first is None:
+            continue
+        ch, bold, dim = line[first]
+        if ch != prompt_char:
+            continue
+        if require_bold_not_dim and not (bold and not dim):
+            continue
+        return all(
+            cell_dim
+            for cell_ch, _, cell_dim in line[first + 1 :]
+            if not cell_ch.isspace()
+        )
+    return False
+
+
+def _antigravity_composer_empty(lines: list[str]) -> bool:
+    """Return True for an empty Antigravity composer box above optional status strips."""
+    if not lines:
+        return False
+    border = lines[-1]
+    if len(border) < _MIN_BORDER_WIDTH or set(border) != {"─"}:
+        return False
+    end = len(lines)
+    while end >= _COMPOSER_HEIGHT:
+        if lines[end - _COMPOSER_HEIGHT : end] == [border, ">", border]:
+            return True
+        prev = next(
+            (idx for idx in range(end - 2, -1, -1) if lines[idx] == border),
+            None,
+        )
+        if prev is None:
+            return False
+        strip = lines[prev + 1 : end - 1]
+        if not strip or not strip[0].startswith("● "):
+            return False
+        end = prev + 1
+    return False
+
+
+def _codex_turn_running(transcript: Path) -> bool:
+    """Find the latest turn boundary even if the TUI hides its busy indicator."""
+    with transcript.open("rb") as handle:
+        end = pos = handle.seek(0, os.SEEK_END)
+        carry = b""
+        while pos:
+            start = max(0, pos - 256 * 1024)
+            handle.seek(start)
+            lines = (handle.read(pos - start) + carry).split(b"\n")
+            if pos == end:
+                lines.pop()  # An in-flight append may end with a partial entry.
+            pos = start
+            carry = lines.pop(0) if pos else b""
+            for line in reversed(lines):
+                if b'"event_msg"' not in line:
+                    continue
+                event = json.loads(line)
+                if event["type"] != "event_msg":
+                    continue
+                kind = event["payload"]["type"]
+                if kind in {"task_started", "task_complete", "turn_aborted"}:
+                    return kind == "task_started"
+    return False
 
 
 def _validate_workspace_id(workspace_id: Any) -> None:
@@ -131,6 +282,7 @@ class SessionBackend(Protocol):
         self, target: Target, text: str, *, enter: bool, raw: bool | None = None
     ) -> bool: ...
     async def send_key(self, target: Target, key: str) -> bool: ...
+    async def prepare_priority_input(self, target: Target) -> None: ...
     async def send_followup(self, target: Target, text: str) -> bool: ...
     async def select_pane(self, target: Target, pane_id: str) -> Target: ...
     async def split(self, target: Target) -> str | None: ...
@@ -377,6 +529,118 @@ class MultiplexerSessionBackend:
                 target.pane_id, key, enter=False, literal=False, window_id=target.id
             )
         return await self.mux.send(target.id, key, enter=False, literal=False, raw=True)
+
+    async def prepare_priority_input(self, target: Target) -> None:
+        """Open a verified empty composer for a priority message."""
+        key = _INTERRUPT_KEYS.get(target.provider)
+        if key is None:
+            raise ProtocolError(
+                422,
+                "unsupported_action",
+                f"Cannot interrupt {target.provider} from Telegram",
+            )
+        state = await self._priority_input_state(target)
+        if state == "ready":
+            return
+        if state == "busy" and not await self.send_key(target, key):
+            raise ProtocolError(
+                503, "backend_unavailable", f"{target.provider} interrupt failed"
+            )
+        if state in {"busy", "survey"}:
+            survey_skipped = False
+            for _ in range(_PRIORITY_POLL_ATTEMPTS):
+                if state == "survey" and not survey_skipped:
+                    if not await self.send_key(target, "0"):
+                        raise ProtocolError(
+                            503, "backend_unavailable", "Antigravity survey skip failed"
+                        )
+                    survey_skipped = True
+                await asyncio.sleep(_PRIORITY_POLL_INTERVAL_S)
+                state = await self._priority_input_state(target)
+                if state == "ready":
+                    return
+        raise ProtocolError(
+            409,
+            "session_busy",
+            f"{target.provider} did not show an empty, ready prompt",
+        )
+
+    async def _priority_input_state(self, target: Target) -> str:
+        if target.provider == "antigravity":
+            return await self._antigravity_input_state(target)
+
+        await self._verify_selected_pane(target)
+        want_ansi = target.provider in {"codex", "claude"}
+        screen = await self.mux.capture_pane_by_id(
+            target.pane_id, window_id=target.id, with_ansi=want_ansi
+        )
+        if not screen or not screen.strip():
+            raise ProtocolError(
+                503, "backend_unavailable", "Cannot verify the agent pane"
+            )
+        styled = _styled_lines(screen) if want_ansi else []
+        plain = _plain_screen(styled) if want_ansi else screen
+        plain_lines = plain.rstrip().splitlines()
+        provider = get_provider_for_window(target.id, provider_name=target.provider)
+        if target.provider == "codex":
+            if target.transcript is None:
+                running = any(
+                    "• Working (" in line and "esc to interrupt)" in line
+                    for line in plain_lines[-12:]
+                )
+            else:
+                running = await asyncio.to_thread(
+                    _codex_turn_running, target.transcript
+                )
+            if running:
+                return "busy"
+            status = provider.parse_terminal_status(plain)
+            if status is not None and status.is_interactive and not status.ui_advisory:
+                return "unknown"
+            return (
+                "ready"
+                if _prompt_line_empty(styled, "›", require_bold_not_dim=True)
+                else "unknown"
+            )
+
+        title = (
+            await self.mux.get_pane_title(target.id)
+            if provider.capabilities.uses_pane_title
+            else ""
+        )
+        status = provider.parse_terminal_status(plain, pane_title=title)
+        if status is not None:
+            return "unknown" if status.is_interactive else "busy"
+        if target.provider == "gemini":
+            return "ready" if title.startswith("Ready:") else "unknown"
+        return (
+            "ready"
+            if _prompt_line_empty(styled, "❯", require_bold_not_dim=False)
+            else "unknown"
+        )
+
+    async def _antigravity_input_state(self, target: Target) -> str:
+        await self._verify_selected_pane(target)
+        screen = await self.mux.capture_pane_by_id(target.pane_id, window_id=target.id)
+        if not screen or not screen.strip():
+            raise ProtocolError(
+                503, "backend_unavailable", "Cannot verify the Antigravity pane"
+            )
+        *body, footer = screen.rstrip().splitlines()
+        hint, _, status = footer.strip().partition("  ")
+        if " · " not in status:
+            return "unknown"
+        if hint == "esc to cancel":
+            return "busy"
+        if hint != "? for shortcuts":
+            return "unknown"
+        lines = [line.strip() for line in body if line.strip()]
+        if [" ".join(line.split()) for line in lines[-2:]] == [
+            "How's the CLI experience so far? Help us improve:",
+            "[1] Good [2] Fine [3] Bad [0] Skip",
+        ]:
+            return "survey"
+        return "ready" if _antigravity_composer_empty(lines) else "unknown"
 
     async def send_followup(self, target: Target, text: str) -> bool:
         if target.provider != "pi":

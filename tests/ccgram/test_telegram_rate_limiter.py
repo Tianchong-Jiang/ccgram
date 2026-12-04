@@ -3,7 +3,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import ExtBot
 
 from ccgram.telegram_rate_limiter import (
@@ -39,6 +39,38 @@ def test_no_retry_sentinel_survives_extbot_transport() -> None:
 
     assert api_kwargs is not None
     assert NO_RETRY_RATE_LIMIT_ARGS in api_kwargs.values()
+
+
+@pytest.mark.parametrize("endpoint", ["editMessageText", "sendMessage"])
+async def test_message_delivery_retries_transport_failures(endpoint: str) -> None:
+    limiter = CCGramAIORateLimiter(max_retries=3)
+    callback = AsyncMock(side_effect=[TimedOut(), NetworkError("Bad Gateway"), True])
+
+    with patch("ccgram.telegram_rate_limiter.asyncio.sleep", new=AsyncMock()):
+        result = await limiter.process_request(callback, (), {}, endpoint, {}, None)
+
+    assert result is True
+    assert callback.await_count == 3
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "error", "rate_limit_args"),
+    [
+        ("createForumTopic", TimedOut(), None),
+        ("editMessageText", BadRequest("Message to edit not found"), None),
+        ("sendMessage", TimedOut(), NO_RETRY_RATE_LIMIT_ARGS),
+    ],
+)
+async def test_transport_retry_respects_endpoint_and_caller(
+    endpoint: str, error: NetworkError, rate_limit_args: int | None
+) -> None:
+    limiter = CCGramAIORateLimiter(max_retries=3)
+    callback = AsyncMock(side_effect=error)
+
+    with pytest.raises(type(error)):
+        await limiter.process_request(callback, (), {}, endpoint, {}, rate_limit_args)
+
+    callback.assert_awaited_once()
 
 
 async def test_default_retry_policy_uses_exponential_backoff_with_jitter() -> None:

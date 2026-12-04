@@ -71,6 +71,22 @@ class TestPTBTelegramClient:
             chat_id=42, text="hi", message_thread_id=7, parse_mode="MarkdownV2"
         )
 
+    async def test_rich_message_uses_telegram_api_with_topic(self, fake_bot: MagicMock):
+        fake_bot.do_api_request = AsyncMock(return_value={"message_id": 48})
+        client = PTBTelegramClient(fake_bot)
+
+        result = await client.send_rich_message(42, "**test**", message_thread_id=7)
+
+        assert result == {"message_id": 48}
+        fake_bot.do_api_request.assert_awaited_once_with(
+            "sendRichMessage",
+            api_kwargs={
+                "chat_id": 42,
+                "message_thread_id": 7,
+                "rich_message": {"markdown": "**test**"},
+            },
+        )
+
     async def test_private_topic_uses_regular_thread_parameter(
         self, fake_bot: MagicMock
     ) -> None:

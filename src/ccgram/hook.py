@@ -124,10 +124,9 @@ _ANTIGRAVITY_HOOK_TIMEOUT_SECONDS = 5
 _TOPIC_NAME_EVENT = "TopicName"
 _TOPIC_NAME_MAX_WORDS = 3
 _TOPIC_NAME_HINT = (
-    "This session is shown as a Telegram topic. As soon as you know your task, "
-    "name the topic after it in 1-3 words by running `ccgram topic name <words>` "
-    "(for example `ccgram topic name Fix login bug`). Run it again when the task "
-    "changes."
+    "This session is shown as a Telegram topic. Keep its current name unless "
+    "the user explicitly asks to rename this topic and gives a new name. "
+    "Apply the requested name (1-3 words) with `ccgram topic name <words>`."
 )
 
 
@@ -1216,10 +1215,15 @@ def _foreground_pgid_on_tty(
     return None
 
 
-def _closest_claude_ancestor(
-    snapshot: dict[int, tuple[int, int, str, str]], start_pid: int
+_AGENT_PROCESS_NAMES = frozenset({"claude", "codex", "agy", "antigravity", "gemini"})
+
+
+def _closest_agent_ancestor(
+    snapshot: dict[int, tuple[int, int, str, str]],
+    start_pid: int,
+    names: frozenset[str] = _AGENT_PROCESS_NAMES,
 ) -> int | None:
-    """Walk parent chain from ``start_pid``; return the closest claude PID, or None."""
+    """Walk parent chain from ``start_pid``; return the closest matching agent PID."""
     cur = start_pid
     visited: set[int] = set()
     for _ in range(40):
@@ -1230,26 +1234,32 @@ def _closest_claude_ancestor(
         if info is None:
             return None
         ppid, _pgid, _stat, cmd_base = info
-        if cmd_base == "claude":
+        if cmd_base in names:
             return cur
         cur = ppid
     return None
 
 
-def _is_nested_session(pane_tty: str) -> bool:
-    """Return True if the hook was fired by a nested (non-foreground) claude.
+def _closest_claude_ancestor(
+    snapshot: dict[int, tuple[int, int, str, str]], start_pid: int
+) -> int | None:
+    """Walk parent chain from ``start_pid``; return the closest claude PID, or None."""
+    return _closest_agent_ancestor(snapshot, start_pid, frozenset({"claude"}))
 
-    A claude whose PID equals the foreground process group id on the pane's
+
+def _is_nested_session(pane_tty: str) -> bool:
+    """Return True if the hook was fired by a nested (non-foreground) agent.
+
+    An agent whose PID equals the foreground process group id on the pane's
     tty is the primary by definition. It is not the only primary shape: a
     launcher that starts the agent as ``bash -lc "... && claude ..."`` leaves
-    the shell leading the group, so the primary claude is a child of the
+    the shell leading the group, so the primary agent is a child of the
     foreground process and its PID never equals the foreground PGID.
 
-    What actually distinguishes a nested claude (e.g. an MCP-server-launched
-    observer such as claude-mem) is that another claude sits above it in the
-    process tree. Testing ancestry rather than group leadership covers both
-    primary shapes, and is what the pgid comparison was approximating anyway,
-    since a nested claude inherits the same pgid.
+    What actually distinguishes a nested agent (e.g. an MCP-server-launched
+    claude-mem observer, or a ``codex exec`` / ``claude -p`` tool call spawned
+    from inside an ``agy`` pane) is that another agent process sits above it in
+    the process tree.
 
     Fails open: returns False on any subprocess error or missing data so
     hook delivery is never made *more* fragile than the status quo.
@@ -1262,7 +1272,7 @@ def _is_nested_session(pane_tty: str) -> bool:
     fg_pgid = _foreground_pgid_on_tty(snapshot, pane_tty)
     if fg_pgid is None:
         return False
-    owner = _closest_claude_ancestor(snapshot, os.getpid())
+    owner = _closest_agent_ancestor(snapshot, os.getpid())
     if owner is None:
         return False
     if owner == fg_pgid:
@@ -1270,7 +1280,7 @@ def _is_nested_session(pane_tty: str) -> bool:
     owner_info = snapshot.get(owner)
     if owner_info is None:
         return False
-    return _closest_claude_ancestor(snapshot, owner_info[0]) is not None
+    return _closest_agent_ancestor(snapshot, owner_info[0]) is not None
 
 
 def _acquire_hook_lock(file: TextIO) -> bool:
@@ -1811,9 +1821,10 @@ def _locate_primary_window(
     )
     # pane_tty is "" for herdr (no tty exposed), so _is_nested_session fails
     # open to False there — the nested-observer guard stays a tmux-only no-op.
-    if provider_name == "claude" and _is_nested_session(identity.pane_tty):
+    if _is_nested_session(identity.pane_tty):
         logger.info(
-            "Skipping hook from nested claude (window_key=%s, session_id=%s, event=%s)",
+            "Skipping hook from nested %s (window_key=%s, session_id=%s, event=%s)",
+            provider_name,
             identity.session_window_key,
             session_id,
             event,

@@ -76,6 +76,10 @@ class TelegramClient(Protocol):
         **kwargs: Any,
     ) -> Message: ...
 
+    async def send_rich_message(
+        self, chat_id: int | str, markdown: str, **kwargs: Any
+    ) -> dict[str, Any]: ...
+
     async def edit_message_text(
         self,
         text: str,
@@ -234,6 +238,19 @@ class PTBTelegramClient:
             chat_id=chat_id,
             text=text,
             **kwargs,
+        )
+
+    async def send_rich_message(
+        self, chat_id: int | str, markdown: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        check_delivery()
+        return await self._bot.do_api_request(
+            "sendRichMessage",
+            api_kwargs={
+                "chat_id": chat_id,
+                "rich_message": {"markdown": markdown},
+                **kwargs,
+            },
         )
 
     async def edit_message_text(
@@ -485,6 +502,14 @@ class FakeTelegramClient:
             },
         )
 
+    async def send_rich_message(
+        self, chat_id: int | str, markdown: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        return self._record(
+            "send_rich_message",
+            {"chat_id": chat_id, "markdown": markdown, **kwargs},
+        )
+
     async def edit_message_text(
         self,
         text: str,
@@ -686,6 +711,7 @@ _DEFAULT_RETURNS: dict[str, Any] = {
     "unpin_all_forum_topic_messages": True,
     "delete_my_commands": True,
     "set_my_commands": True,
+    "send_rich_message": {},
 }
 
 
