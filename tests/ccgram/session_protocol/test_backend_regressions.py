@@ -739,11 +739,19 @@ async def test_action_uses_agent_submission_or_raw_shell_input(
     "mode, expected_keys, error",
     [
         ("idle", ["priority"], ""),
+        ("auto_hint", ["priority"], ""),
+        ("plan_hint", ["priority"], ""),
+        ("accept_edits_hint", ["priority"], ""),
+        ("best_of_n_hint", ["priority"], ""),
+        ("typed_hint", [], "ready prompt"),
         ("idle_with_tasks", ["priority"], ""),
         ("idle_with_subagent", ["priority"], ""),
         ("idle_with_wrapped_task", ["priority"], ""),
         ("busy", ["Escape", "priority"], ""),
+        ("redraw_then_busy", ["Escape", "priority"], ""),
+        ("redraw_then_ready", ["priority"], ""),
         ("survey", ["0", "priority"], ""),
+        ("survey_then_busy", ["0", "Escape", "priority"], ""),
         ("busy_then_survey", ["Escape", "0", "priority"], ""),
         ("stuck_survey", ["0"], "ready prompt"),
         ("stuck", ["Escape"], "ready prompt"),
@@ -769,6 +777,19 @@ async def test_priority_telegram_prompt_verifies_antigravity_interrupt(
     status = "    auto · Gemini 4 Neon · xhigh · 4 task(s)"
     footer = f"? for shortcuts{status}"
     idle = f"{composer}{footer}"
+    hints = {
+        "auto_hint": "Auto mode: edits & safe commands auto-approved",
+        "plan_hint": "Plan mode: research & plan only",
+        "accept_edits_hint": "Accept-edits mode: file edits auto-approved",
+        "best_of_n_hint": "Best-of-N mode: parallel arms, /model to pick models",
+    }
+    idle_hints = {
+        key: (
+            f"{border}\n\x1b[94m>\x1b[39m \x1b[90m{hint}"
+            f" (shift+tab to cycle)\x1b[39m\n{border}\n{footer}"
+        )
+        for key, hint in hints.items()
+    }
     busy = f"{composer}{tasks}esc to cancel{status}"
     survey = (
         "  How's the CLI experience so far? Help us improve:\n"
@@ -778,12 +799,17 @@ async def test_priority_telegram_prompt_verifies_antigravity_interrupt(
     mux.foreground.return_value = ForegroundInfo(23, 23, ["agy"], "/tmp")
     mux.capture_pane_by_id.return_value = {
         "idle": idle,
+        **idle_hints,
+        "typed_hint": idle_hints["auto_hint"].replace("\x1b[90m", "\x1b[39m"),
         "idle_with_tasks": f"{composer}{tasks}{footer}",
         "idle_with_subagent": f"{composer}{subagent}{footer}",
         "idle_with_wrapped_task": f"{composer}{wrapped_task}{footer}",
         "busy": busy,
+        "redraw_then_busy": busy,
+        "redraw_then_ready": idle,
         "busy_then_survey": busy,
         "survey": survey,
+        "survey_then_busy": survey,
         "stuck_survey": survey,
         "stuck": busy,
         "unrecognized_dialog": (
@@ -796,17 +822,34 @@ async def test_priority_telegram_prompt_verifies_antigravity_interrupt(
         "changed": busy,
     }[mode]
 
+    if mode in {"redraw_then_busy", "redraw_then_ready"}:
+        redraw = True
+
+        async def capture(_pane, **kwargs):
+            nonlocal redraw
+            if redraw and kwargs.get("with_ansi"):
+                redraw = False
+                return f"{composer}{tasks}"
+            return mux.capture_pane_by_id.return_value
+
+        mux.capture_pane_by_id.side_effect = capture
+
+    transitions = {
+        ("busy", "Escape"): idle,
+        ("redraw_then_busy", "Escape"): idle,
+        ("survey_then_busy", "Escape"): idle,
+        ("busy_then_survey", "Escape"): survey,
+        ("survey", "0"): idle,
+        ("busy_then_survey", "0"): idle,
+        ("survey_then_busy", "0"): busy,
+    }
+
     async def send(pane, text, **kwargs):
         assert pane == "%1" and kwargs["window_id"] == "@1"
-        if text == "Escape":
-            if mode == "busy":
-                mux.capture_pane_by_id.return_value = idle
-            if mode == "busy_then_survey":
-                mux.capture_pane_by_id.return_value = survey
-            if mode == "changed":
-                mux.foreground.return_value = ForegroundInfo(24, 24, ["agy"], "/tmp")
-        if text == "0" and mode != "stuck_survey":
-            mux.capture_pane_by_id.return_value = idle
+        if (mode, text) in transitions:
+            mux.capture_pane_by_id.return_value = transitions[mode, text]
+        if mode == "changed" and text == "Escape":
+            mux.foreground.return_value = ForegroundInfo(24, 24, ["agy"], "/tmp")
         return True
 
     mux.send_to_pane.side_effect = send

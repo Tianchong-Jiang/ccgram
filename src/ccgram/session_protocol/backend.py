@@ -55,24 +55,37 @@ _SGR_BOLD = 1
 _SGR_DIM = 2
 _SGR_RESET_INTENSITY = frozenset({0, 22})
 _SGR_EXTENDED_COLOR = frozenset({38, 48, 58})
+_SGR_BRIGHT_BLACK_STATE = dict.fromkeys((0, *range(30, 40), *range(91, 98)), False) | {
+    90: True
+}
 _MIN_BORDER_WIDTH = 10
 _COMPOSER_HEIGHT = 3
+_ANTIGRAVITY_MODE_HINTS = {
+    "Plan mode: research & plan only (shift+tab to cycle)",
+    "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+}
 _ANSI_TOKEN_RE = re.compile(
     r"\x1b\[([0-9:;?]*)([@-~])"
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
     r"|\x1b[@-Z\\-_]"
 )
+_StyledCell = tuple[str, bool, bool, bool]
 
 
-def _apply_sgr(params_text: str, bold: bool, dim: bool) -> tuple[bool, bool]:
-    """Update ECMA-48 bold/dim state from one CSI SGR parameter string."""
+def _apply_sgr(
+    params_text: str, bold: bool, dim: bool, bright_black: bool
+) -> tuple[bool, bool, bool]:
+    """Update intensity and bright-black foreground from CSI SGR parameters."""
     if not params_text:
-        return False, False
+        return False, False, False
     tokens = params_text.split(";")
     index = 0
     while index < len(tokens):
         head = tokens[index].partition(":")[0]
         code = int(head) if head.isdigit() else 0
+        bright_black = _SGR_BRIGHT_BLACK_STATE.get(code, bright_black)
         if code in _SGR_RESET_INTENSITY:
             bold = False
             dim = False
@@ -90,36 +103,37 @@ def _apply_sgr(params_text: str, bold: bool, dim: bool) -> tuple[bool, bool]:
                 elif mode == "2":
                     index += 4
         index += 1
-    return bold, dim
+    return bold, dim, bright_black
 
 
-def _styled_lines(screen: str) -> list[list[tuple[str, bool, bool]]]:
-    """Parse tmux ANSI output into lines of ``(char, bold, dim)`` cells."""
+def _styled_lines(screen: str) -> list[list[_StyledCell]]:
+    """Parse tmux ANSI output into lines of (char, bold, dim, bright_black)."""
     bold = False
     dim = False
-    result: list[list[tuple[str, bool, bool]]] = []
+    bright_black = False
+    result: list[list[_StyledCell]] = []
     for raw_line in screen.rstrip().splitlines():
-        cells: list[tuple[str, bool, bool]] = []
+        cells: list[_StyledCell] = []
         pos = 0
         for match in _ANSI_TOKEN_RE.finditer(raw_line):
             for ch in raw_line[pos : match.start()]:
-                cells.append((ch, bold, dim))
+                cells.append((ch, bold, dim, bright_black))
             params, final = match.group(1), match.group(2)
             if final == "m" and params is not None and "?" not in params:
-                bold, dim = _apply_sgr(params, bold, dim)
+                bold, dim, bright_black = _apply_sgr(params, bold, dim, bright_black)
             pos = match.end()
         for ch in raw_line[pos:]:
-            cells.append((ch, bold, dim))
+            cells.append((ch, bold, dim, bright_black))
         result.append(cells)
     return result
 
 
-def _plain_screen(styled: list[list[tuple[str, bool, bool]]]) -> str:
-    return "\n".join("".join(ch for ch, _, _ in line) for line in styled)
+def _plain_screen(styled: list[list[_StyledCell]]) -> str:
+    return "\n".join("".join(ch for ch, _, _, _ in line) for line in styled)
 
 
 def _prompt_line_empty(
-    styled: list[list[tuple[str, bool, bool]]],
+    styled: list[list[_StyledCell]],
     prompt_char: str,
     *,
     require_bold_not_dim: bool,
@@ -127,22 +141,37 @@ def _prompt_line_empty(
     """Return True if the bottom-most active composer prompt has no non-dim text."""
     for line in reversed(styled):
         first = next(
-            (idx for idx, (ch, _, _) in enumerate(line) if not ch.isspace()),
+            (idx for idx, (ch, _, _, _) in enumerate(line) if not ch.isspace()),
             None,
         )
         if first is None:
             continue
-        ch, bold, dim = line[first]
+        ch, bold, dim, _ = line[first]
         if ch != prompt_char:
             continue
         if require_bold_not_dim and not (bold and not dim):
             continue
         return all(
             cell_dim
-            for cell_ch, _, cell_dim in line[first + 1 :]
+            for cell_ch, _, cell_dim, _ in line[first + 1 :]
             if not cell_ch.isspace()
         )
     return False
+
+
+def _antigravity_screen(screen: str) -> str:
+    """Remove the CLI's grey permission-mode placeholder from its composer."""
+    lines = []
+    for cells in _styled_lines(screen):
+        text = "".join(ch for ch, _, _, _ in cells)
+        if (
+            text.startswith("> ")
+            and text[2:].strip() in _ANTIGRAVITY_MODE_HINTS
+            and all(grey for ch, _, _, grey in cells[2:] if not ch.isspace())
+        ):
+            text = ">"
+        lines.append(text)
+    return "\n".join(lines)
 
 
 def _antigravity_composer_empty(lines: list[str]) -> bool:
@@ -540,25 +569,40 @@ class MultiplexerSessionBackend:
                 f"Cannot interrupt {target.provider} from Telegram",
             )
         state = await self._priority_input_state(target)
+        initial_state = state
+        interrupted = survey_skipped = False
+        remaining = _PRIORITY_POLL_ATTEMPTS
+        while state != "ready" and remaining:
+            if state == "busy" and not interrupted:
+                if not await self.send_key(target, key):
+                    raise ProtocolError(
+                        503,
+                        "backend_unavailable",
+                        f"{target.provider} interrupt failed",
+                    )
+                interrupted = True
+                remaining = _PRIORITY_POLL_ATTEMPTS
+            elif state == "survey" and not survey_skipped:
+                if not await self.send_key(target, "0"):
+                    raise ProtocolError(
+                        503, "backend_unavailable", "Antigravity survey skip failed"
+                    )
+                survey_skipped = True
+                remaining = _PRIORITY_POLL_ATTEMPTS
+            # A terminal redraw can temporarily obscure the composer or footer.
+            await asyncio.sleep(_PRIORITY_POLL_INTERVAL_S)
+            remaining -= 1
+            state = await self._priority_input_state(target)
         if state == "ready":
             return
-        if state == "busy" and not await self.send_key(target, key):
-            raise ProtocolError(
-                503, "backend_unavailable", f"{target.provider} interrupt failed"
-            )
-        if state in {"busy", "survey"}:
-            survey_skipped = False
-            for _ in range(_PRIORITY_POLL_ATTEMPTS):
-                if state == "survey" and not survey_skipped:
-                    if not await self.send_key(target, "0"):
-                        raise ProtocolError(
-                            503, "backend_unavailable", "Antigravity survey skip failed"
-                        )
-                    survey_skipped = True
-                await asyncio.sleep(_PRIORITY_POLL_INTERVAL_S)
-                state = await self._priority_input_state(target)
-                if state == "ready":
-                    return
+        logger.warning(
+            "Priority input blocked for %s (%s): initial=%s final=%s interrupted=%s",
+            target.id,
+            target.provider,
+            initial_state,
+            state,
+            interrupted,
+        )
         raise ProtocolError(
             409,
             "session_busy",
@@ -621,12 +665,14 @@ class MultiplexerSessionBackend:
 
     async def _antigravity_input_state(self, target: Target) -> str:
         await self._verify_selected_pane(target)
-        screen = await self.mux.capture_pane_by_id(target.pane_id, window_id=target.id)
+        screen = await self.mux.capture_pane_by_id(
+            target.pane_id, window_id=target.id, with_ansi=True
+        )
         if not screen or not screen.strip():
             raise ProtocolError(
                 503, "backend_unavailable", "Cannot verify the Antigravity pane"
             )
-        *body, footer = screen.rstrip().splitlines()
+        *body, footer = _antigravity_screen(screen).rstrip().splitlines()
         hint, _, status = footer.strip().partition("  ")
         if " · " not in status:
             return "unknown"
